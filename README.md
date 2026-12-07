@@ -85,15 +85,9 @@ working directory. They are intentionally excluded by `.gitignore`.
 
 ## Provenance
 
-- Final C code SHA256:
-  `263531594528c4f1fd41cdf40448e9f9704ebf509c173aba52a87e8963875956`
-- Final C component library SHA256:
-  `313e5df42263e931c985e2d503f73b5779f05ff8fd37720d56389553e024b20e`
-- Frozen E1 component library SHA256:
-  `e6e46b325ec4d963f38c3c5c60cb76f705a76f47179a8c793d53efc6a56ff867`
-
-The final C library includes the component-description corrections. The frozen
-library is included for exact reproduction of the reported E1 experiments.
+This is the final C release. The frozen E1 library is included for exact
+reproduction; full provenance and verification details are in the Supplementary
+Material, and checksums are in `SHA256SUMS`.
 
 ## Data availability
 
