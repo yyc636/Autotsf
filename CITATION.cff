@@ -17,6 +17,7 @@ authors:
     given-names: Yingjie
 year: 2026
 type: software
+license: MIT
 keywords:
   - time series forecasting
   - automated machine learning

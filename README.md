@@ -107,6 +107,10 @@ If you use this code, please cite the AutoTSF manuscript. A `CITATION.cff` file 
 provided for reference managers. The paper is under review at *Electronics*
 (MDPI); the final citation will be updated after acceptance.
 
+## License
+
+MIT. See `LICENSE` for details.
+
 ## Contact
 
 Yingchao You, South China Agricultural University, Guangzhou, China.
