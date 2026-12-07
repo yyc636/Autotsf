@@ -1,6 +1,7 @@
 cff-version: 1.2.0
 message: "If you use this code, please cite the AutoTSF manuscript."
 title: "AutoTSF: An LLM-Driven Multi-Round Collaborative Decision Framework for Automated Time Series Forecasting"
+repository-code: "https://github.com/yyc636/Autotsf"
 authors:
   - family-names: You
     given-names: Yingchao

@@ -1,5 +1,7 @@
 # AutoTSF: Component-Level Automated Time Series Forecasting
 
+Repository: <https://github.com/yyc636/Autotsf>
+
 AutoTSF is a component-level automated time-series forecasting framework. It uses
 a DeepSeek LLM to compose forecasting pipelines at the component level from a
 verified library of 124 components in 8 categories, with symbolic component
