@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use this code, please cite the AutoTSF manuscript."
+title: "AutoTSF: An LLM-Driven Multi-Round Collaborative Decision Framework for Automated Time Series Forecasting"
+authors:
+  - family-names: You
+    given-names: Yingchao
+  - family-names: Feng
+    given-names: Qishan
+  - family-names: Mo
+    given-names: Yuqing
+  - family-names: Zeng
+    given-names: Zhongjie
+  - family-names: Gao
+    given-names: Yuefang
+  - family-names: Kuang
+    given-names: Yingjie
+year: 2026
+type: software
+keywords:
+  - time series forecasting
+  - automated machine learning
+  - large language models
+  - component-level composition

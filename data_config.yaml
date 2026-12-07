@@ -1,0 +1,163 @@
+
+electricity:
+  data_path: "./data/electricity.csv"
+  target_column: "OT"
+  seq_len: 96
+  pred_len: 24
+  split_time: "2014-01-01"
+  # freq: "H"
+  task_description: "电力消耗预测，使用96小时（4天）历史数据预测未来24小时（1天）的电力消耗，包含321个用电区域的多元时间序列。数据具有明显的周期性和趋势性，可能存在季节性波动、节假日效应及天气影响。建议选择能捕捉长期依赖和多变量交互的组件，如基于注意力机制或Transformer的模型，并考虑数据预处理以应对噪声和缺失值。"
+  n_features: 321
+  features_detected: true
+  best_components: []  # 设置为空列表
+
+
+etth1:
+  data_path: "./data/ETTh1.csv"
+  target_column: "OT"
+  seq_len: 96
+  pred_len: 24
+  split_time: "2016-07-01"
+#  freq: "H"
+  task_description: "电力变压器温度预测，使用96小时（4天）历史数据预测未来24小时（1天）的温度，包含7个相关特征"
+  n_features: 7
+  features_detected: true
+#  best_components: [
+#    "dp_tsrm_01",
+#    "in_patchtst_01",
+#    "fe_fedformer_01",
+#    "bb_nhits_01",
+#    "oh_wpmixer_01",
+#    "lf_lightts_01",
+#    "ts_dlinear_01",
+#    "inf_patchtst_01"]  # 设置为空列表
+  best_components: []  # 设置为空列表
+
+# solar 数据集已移除
+
+traffic:
+  data_path: "./data/traffic.csv"
+  target_column: "OT"
+  seq_len: 96
+  pred_len: 24
+  split_time: "2018-01-01"
+#  freq: "H"
+  task_description: "交通流量预测，使用96小时（4天）历史数据预测未来24小时（1天）的交通流量，包含861个传感器的多元时间序列"
+  n_features: 862
+  features_detected: true
+  default_batch_size: 16
+  default_epochs: 15
+  best_components: []  # 设置为空列表
+
+etth2:
+  data_path: "./data/ETTh2.csv"
+  target_column: "OT"
+  seq_len: 96
+  pred_len: 24
+  split_time: "2016-07-01"
+#  freq: "H"
+  task_description: "电力变压器温度预测（ETTh2），使用96小时（4天）历史数据预测未来24小时（1天）的温度"
+  n_features: 7
+  features_detected: true
+#  best_components: [
+#    "in_itr_01",
+#    "fe_tsn_01",
+#    "ts_chronos_01",
+#    "oh_mc_01",
+#    "bb_mc_01",
+#    "bb_fretts_01",
+#    "dp_tsrm_01",
+#    "dp_chronos_01"]  # 设置为空列表
+  best_components: []  # 设置为空列表
+
+ettm1:
+  data_path: "./data/ETTm1.csv"
+  target_column: "OT"
+  seq_len: 96
+  pred_len: 24
+  split_time: "2016-07-01"
+#  freq: "min"
+  task_description: "电力变压器温度预测（ETTm1），使用96分钟历史数据预测未来24分钟的温度"
+  n_features: 7
+  features_detected: true
+#  best_components: [
+#    "bb_patchtst_01",
+#    "dp_tsrm_01",
+#    "in_lightts_01",
+#    "fe_dlinear_01",
+#    "oh_general_01",
+#    "lf_fedformer_01",
+#    "ts_wpmixer_01",
+#    "inf_nhits_01"
+#]  # 设置为空列表
+  best_components: [
+  ]  # 设置为空列表
+
+
+exchange_rate:
+  data_path: "./data/exchange_rate.csv"
+  target_column: "OT"
+  seq_len: 96
+  pred_len: 24
+  split_time: "1995-01-01"
+  # freq: "D"
+  task_description: "汇率预测，使用96天历史数据预测未来24天的汇率变化，包含7个货币对的汇率数据"
+  n_features: 8
+  features_detected: true
+  best_components: [
+   ]  # 设置为空列表
+
+ettm2:
+  data_path: "./data/ETTm2.csv"
+  target_column: "OT"
+  seq_len: 96
+  pred_len: 24
+  split_time: "2016-07-01"
+#  freq: "min"
+  task_description: "电力变压器温度预测（ETTm2），使用96分钟历史数据预测未来24分钟的温度"
+  n_features: 7
+  features_detected: true
+#  best_components: [
+#    "in_tsrm_01",
+#    "fe_lightts_01",
+#    "inf_dlinear_01",
+#    "bb_patchtst_01",
+#    "bb_tmixer_01",
+#    "dp_mc_01",
+#    "oh_general_01",
+#    "lf_fedformer_01"]  # 设置为空列表
+  best_components: []  # 设置为空列表
+
+weather:
+  data_path: "./data/weather.csv"
+  target_column: "OT"
+  seq_len: 96
+  pred_len: 24
+  split_time: "2020-06-01"
+#  freq: "10min"
+  task_description: "气象数据预测，使用960分钟（16小时）历史数据预测未来240分钟（4小时）的气象指标"
+  n_features: 21
+  features_detected: true
+#  best_components: [
+#    "dp_tsrm_01",
+#    "oh_general_01",
+#    "bb_itr_01",
+#    "bb_tsn_01",
+#    "fe_dlinear_01",
+#    "fe_fretts_01",
+#    "in_lightts_01",
+#    "inf_general_01"
+#  ]
+  best_components: []  # 设置为空列表
+
+national_illness:
+  data_path: "./data/national_illness.csv"
+  target_column: "OT"
+  seq_len: 48
+  pred_len: 12
+  split_time: "2018-01-01"
+#  freq: "W"
+  task_description: "疾病监测预测，使用48周历史数据预测未来12周的疾病趋势"
+  n_features: 7
+  features_detected: true
+  best_components: []  # 设置为空列表

@@ -1,0 +1,64 @@
+# dataset_config.yaml
+electricity:
+  data_path: "./data/electricity.csv"
+  target_column: "OT"
+  seq_len: 96
+  pred_len: 24
+  freq: "H"
+  description: "电力消耗数据集"
+
+etth1:
+  data_path: "./data/ETTh1.csv"
+  target_column: "OT"
+  seq_len: 96
+  pred_len: 24
+  freq: "H"
+  description: "ETT小时数据集"
+
+etth2:
+  data_path: "./data/ETTh2.csv"
+  target_column: "OT"
+  seq_len: 96
+  pred_len: 24
+  freq: "H"
+  description: "ETT小时数据集"
+
+ettm1:
+  data_path: "./data/ETTm1.csv"
+  target_column: "OT"
+  seq_len: 96
+  pred_len: 24
+  freq: "min"
+  description: "ETT分钟数据集"
+
+ettm2:
+  data_path: "./data/ETTm2.csv"
+  target_column: "OT"
+  seq_len: 96
+  pred_len: 24
+  freq: "min"
+  description: "ETT分钟数据集"
+
+weather:
+  data_path: "./data/weather.csv"
+  target_column: "OT"
+  seq_len: 96
+  pred_len: 24
+  freq: "10min"
+  description: "气象数据集，包含21个气象变量的10分钟观测数据，OT为目标变量"
+
+traffic:
+  data_path: "./data/traffic.csv"
+  target_column: "OT"
+  seq_len: 96
+  pred_len: 24
+  freq: "H"
+  description: "交通流量数据集，包含861个传感器的每小时流量数据"
+
+national_illness:
+  data_path: "./data/national_illness.csv"
+  target_column: "OT"
+  seq_len: 96
+  pred_len: 24
+  freq: "W"
+  description: "国际疾病监测数据集，每周更新"

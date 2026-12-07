@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.env
+
+# AutoTSF generated artifacts
+automl_results/
+automl_logs/
+generated_pipelines/
+history/
+results/
+logs/
+*.pth
+*.npy
+
+# Local data
+data/
+processed_data/
+*.csv
+
+# OS/editor
+.DS_Store
+.idea/
+.vscode/

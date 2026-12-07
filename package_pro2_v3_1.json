@@ -1,0 +1,5686 @@
+{
+  "component_library": [
+    {
+      "id": "dp_mc_01",
+      "name": "Mixture Gaussian Distribution Modeling",
+      "category": "data_preprocessing",
+      "framework": "MC-ANN",
+      "description": "对时间序列进行高斯混合分布建模，提取统计特征并聚类。实现步骤：1. 定义片段长度segment_len=24和步长stride=8，计算n_segments = (seq_len - segment_len) // stride + 1；2. 滑动窗口分割：使用torch.unfold或循环提取重叠的时间片段，得到[batch, n_segments, segment_len, n_vars]；3. 片段级统计特征计算：对每个片段独立计算5种统计特征：均值(mean)、方差(var)、偏度(skew)、峰度(kurt)、自相关系数(acf lag=1)，组合成特征向量feat_dim = 5 * n_vars；4. 特征标准化：计算所有片段的均值和标准差，对特征进行标准化(x - mean)/std，保存统计量用于后续使用（注意：均值和标准差必须detach()，不参与梯度计算）；5. 高斯混合聚类：将标准化后的特征展平为[batch * n_segments, feat_dim]，使用sklearn.mixture.GaussianMixture拟合，通过BIC确定最佳聚类数k（搜索范围2-10）；6. 聚类标签分配：为每个片段分配聚类标签，重塑为[batch, n_segments]；7. 输出：聚类标签[batch, n_segments]、片段特征[batch, n_segments, feat_dim]、特征均值[feat_dim]、特征标准差[feat_dim]。注意：片段特征将传递给oh_mc_01用于注意力权重计算，必须保留完整特征维度。重要实现约束：训练时重新拟合GMM，推理时使用保存的GMM，如果推理时GMM为None应抛出异常；所有输出张量必须与输入x在同一设备上，使用labels = torch.tensor(labels, device=x.device)确保设备一致性。",
+      "input_interface": {
+        "raw_series": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "n_vars"
+          ]
+        }
+      },
+      "output_interface": {
+        "segment_labels": {
+          "type": "int64",
+          "shape": [
+            "batch",
+            "n_segments"
+          ]
+        },
+        "segment_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_segments",
+            "feat_dim"
+          ]
+        },
+        "feature_means": {
+          "type": "float32",
+          "shape": [
+            "feat_dim"
+          ]
+        },
+        "feature_stds": {
+          "type": "float32",
+          "shape": [
+            "feat_dim"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [],
+        "provides": [
+          "mixture_labels",
+          "seg_features",
+          "norm_stats"
+        ],
+        "compatible_with": [
+          "in_mc_01",
+          "oh_mc_01"
+        ],
+        "incompatible_with": [
+          "dp_patchtst_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "in_mc_01",
+      "name": "Mixture-Aware Input Interface",
+      "category": "input_interface",
+      "framework": "MC-ANN",
+      "description": "集成混合聚类信息的输入接口。实现步骤：1. 输入原始序列[batch, seq_len, n_vars]和聚类标签[batch, n_segments]；2. 标签扩展：使用F.interpolate将聚类标签从n_segments上采样到seq_len，必须使用mode='nearest'确保标签为整数，得到每个时间点的模式标签[batch, seq_len]；3. 聚类嵌入：创建nn.Embedding(max_clusters=10, embedding_dim=64)，为每个时间点查找对应的模式嵌入[batch, seq_len, 64]（注意：确保聚类标签值在[0, max_clusters-1]范围内，超出部分截断）；4. 原始特征投影：通过nn.Linear(n_vars, 192)将原始序列投影到隐藏空间，hidden_dim=256，投影维度=256-64=192；5. 特征拼接：在最后一维拼接投影特征和模式嵌入，得到[batch, seq_len, hidden_dim=256]；6. 层归一化：对拼接后的特征应用LayerNorm；7. 输出混合感知特征[batch, seq_len, hidden_dim]。所有操作必须在输入x的设备上进行。",
+      "input_interface": {
+        "raw_series": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "n_vars"
+          ]
+        },
+        "segment_labels": {
+          "type": "int64",
+          "shape": [
+            "batch",
+            "n_segments"
+          ]
+        }
+      },
+      "output_interface": {
+        "encoded_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "hidden_dim"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "dp_mc_01"
+        ],
+        "provides": [
+          "mixture_encoded"
+        ],
+        "compatible_with": [
+          "fe_mc_01"
+        ],
+        "incompatible_with": [
+          "in_patchtst_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "fe_mc_01",
+      "name": "Grouped Auto-Encoder Feature Processor",
+      "category": "feature_processor",
+      "framework": "MC-ANN",
+      "description": "分组自编码器特征处理器，对应MC-ANN的AEF模块。实现步骤：1. 输入编码特征[batch, seq_len, hidden_dim]和聚类标签[batch, n_segments]；2. 标签扩展：将聚类标签上采样到seq_len，得到每个时间点的模式标签[batch, seq_len]；3. 动态分组处理：必须通过labels.max().item() + 1获取实际聚类数n_clusters，不能硬编码，只使用前n_clusters个自编码器；4. 创建自编码器组：初始化max_clusters=10个并行的自编码器，每个自编码器结构：编码器(Linear: hidden_dim→64, ReLU, Linear: 64→64)，解码器(Linear: 64→64, ReLU, Linear: 64→hidden_dim)；5. 掩码处理：对每个聚类k，创建掩码mask_k = (labels == k).float().unsqueeze(-1)，提取对应位置特征masked_features = x * mask_k，通过自编码器k处理得到processed_k = autoencoder_k(masked_features)（注意：如果mask_k.sum() == 0，跳过该聚类）；6. 门控机制：为每个自编码器添加可学习门控权重gate_weights[10]，应用processed_k = processed_k * gate_weights[k] * mask_k；7. 特征聚合：output = sum(processed_k over k)；8. 残差连接：output = x + output * residual_scale（residual_scale初始化为0.1防止梯度爆炸）；9. 输出处理后的特征[batch, seq_len, hidden_dim]。确保masked_features的梯度能正确流向被选中的位置。",
+      "input_interface": {
+        "encoded_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "hidden_dim"
+          ]
+        },
+        "segment_labels": {
+          "type": "int64",
+          "shape": [
+            "batch",
+            "n_segments"
+          ]
+        }
+      },
+      "output_interface": {
+        "processed_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "hidden_dim"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "in_mc_01"
+        ],
+        "provides": [
+          "group_processed"
+        ],
+        "compatible_with": [
+          "bb_mc_01"
+        ],
+        "incompatible_with": [
+          "fe_patchtst_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "bb_mc_01",
+      "name": "Mixture Attention Backbone",
+      "category": "backbone_core",
+      "framework": "MC-ANN",
+      "description": "混合注意力骨干网络，建模跨模式依赖。实现步骤：1. 输入处理后的特征[batch, seq_len, hidden_dim]和聚类标签[batch, n_segments]；2. 标签扩展：将聚类标签上采样到seq_len，得到每个时间点的模式标签[batch, seq_len]；3. 注意力掩码生成：使用向量化操作生成布尔掩码mask = (labels.unsqueeze(1) != labels.unsqueeze(2))，形状[batch, seq_len, seq_len]，True表示不同聚类（需要被mask），避免三重循环；4. 掩码适配多头注意力：将掩码扩展为[batch * n_heads, seq_len, seq_len]；5. 位置编码：添加可学习位置编码pos_encoding[1, seq_len, hidden_dim]（使用切片pos_encoding[:, :seq_len, :]适配不同长度）；6. Transformer编码：堆叠N=3层TransformerEncoderLayer（d_model=hidden_dim, nhead=8, dim_feedforward=1024, dropout=0.1, batch_first=True），每层包含多头注意力和前馈网络，应用步骤4生成的掩码（重要：掩码必须使用布尔类型，避免float('-inf')导致性能警告）；7. 层归一化：每层后添加LayerNorm；8. 输出骨干特征[batch, seq_len, hidden_dim]。",
+      "input_interface": {
+        "processed_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "hidden_dim"
+          ]
+        },
+        "segment_labels": {
+          "type": "int64",
+          "shape": [
+            "batch",
+            "n_segments"
+          ]
+        }
+      },
+      "output_interface": {
+        "backbone_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "hidden_dim"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "fe_mc_01"
+        ],
+        "provides": [
+          "high_level_features"
+        ],
+        "compatible_with": [
+          "oh_mc_01"
+        ],
+        "incompatible_with": [
+          "bb_patchtst_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "oh_mc_01",
+      "name": "Weights Attention Output Head",
+      "category": "output_head",
+      "framework": "MC-ANN",
+      "description": "权重注意力输出头，对应MC-ANN的WAN模块。实现步骤：1. 输入骨干特征[batch, seq_len, hidden_dim]和来自dp_mc_01的片段特征[batch, n_segments, feat_dim]；2. 全局池化：对骨干特征进行全局平均池化，得到整体表示[batch, hidden_dim]；3. 注意力权重计算：将片段特征通过线性层投影到hidden_dim作为keys和values（注意：片段特征必须保持原始特征维度feat_dim，不能取平均或池化），整体表示作为query，计算注意力分数scores = query @ keys^T / sqrt(hidden_dim)，得到[batch, 1, n_segments]；4. 权重归一化：对scores应用softmax得到注意力权重weights[batch, n_segments]；5. 独立预测头：为每个片段创建独立的预测头nn.Linear(hidden_dim, pred_len * n_vars)，共n_segments个（即使实际聚类数小于n_segments也要保持）；6. 分段预测：对每个片段k，pred_k = head_k(整体表示).view(batch, pred_len, n_vars)，得到[batch, pred_len, n_vars]；7. 加权融合：final_pred = sum(weights_k.unsqueeze(-1).unsqueeze(-1) * pred_k over k)，确保weights扩展后的形状与predictions匹配；8. 输出：最终预测[batch, pred_len, n_vars]和模式权重[batch, n_segments]。",
+      "input_interface": {
+        "backbone_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "hidden_dim"
+          ]
+        },
+        "segment_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_segments",
+            "feat_dim"
+          ]
+        }
+      },
+      "output_interface": {
+        "forecast": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "n_vars"
+          ]
+        },
+        "mode_weights": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_segments"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "bb_mc_01",
+          "dp_mc_01"
+        ],
+        "provides": [
+          "weighted_forecast"
+        ],
+        "compatible_with": [
+          "lf_mc_01"
+        ],
+        "incompatible_with": [
+          "oh_patchtst_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "lf_mc_01",
+      "name": "Mixture-Aware Loss Function",
+      "category": "loss_function",
+      "framework": "MC-ANN",
+      "description": "考虑混合分布的损失函数。实现步骤：1. 输入最终预测[batch, pred_len, n_vars]、真实值[batch, pred_len]、聚类标签[batch, n_segments]、特征统计量[feat_dim]；2. 标签扩展：将聚类标签上采样到pred_len，得到每个预测点的模式标签[batch, pred_len]；3. 类别平衡权重计算：获取唯一标签unique_labels和计数counts，total_samples = pred_len，为每个模式计算权重w_k = total_samples / (n_clusters * (count_k + 1e-8))；4. 样本权重矩阵创建：创建权重矩阵sample_weights[batch, pred_len]，对属于模式k的位置赋值为w_k；5. 基础MSE损失计算：mse_loss = F.mse_loss(predictions, targets.unsqueeze(-1).expand(-1, -1, n_vars), reduction='none')，得到[batch, pred_len, n_vars]；6. 加权MSE：weighted_mse = (mse_loss * sample_weights.unsqueeze(-1)).mean()；7. 分布正则化：使用dp_mc_01提供的特征统计量对预测进行反标准化，计算预测分布与真实分布的差异dist_reg = MSE(pred_mean, target_mean) + MSE(pred_std, target_std)（重要：feature_means和feature_stds是片段特征的统计量，不是预测目标的统计量，需要单独保存目标变量的统计量或重新设计正则化项）；8. 总损失：total_loss = weighted_mse + lambda_reg * dist_reg，lambda_reg=0.01；9. 输出标量损失值。",
+      "input_interface": {
+        "predictions": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "n_vars"
+          ]
+        },
+        "targets": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len"
+          ]
+        },
+        "segment_labels": {
+          "type": "int64",
+          "shape": [
+            "batch",
+            "n_segments"
+          ]
+        },
+        "feature_means": {
+          "type": "float32",
+          "shape": [
+            "feat_dim"
+          ]
+        },
+        "feature_stds": {
+          "type": "float32",
+          "shape": [
+            "feat_dim"
+          ]
+        }
+      },
+      "output_interface": {
+        "loss": {
+          "type": "float32",
+          "shape": []
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "oh_mc_01",
+          "dp_mc_01"
+        ],
+        "provides": [
+          "training_loss"
+        ],
+        "compatible_with": [
+          "ts_mc_01"
+        ],
+        "incompatible_with": [
+          "lf_patchtst_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "ts_mc_01",
+      "name": "EM-based Training Strategy",
+      "category": "training_strategy",
+      "framework": "MC-ANN",
+      "description": "端到端混合聚类训练策略，使用EM算法思想。实现步骤：1. 初始化：随机初始化网络参数，使用dp_mc_01获得初始聚类标签；2. E步（每2个epoch执行：epoch % 2 == 0 and epoch > 0）：固定网络参数，对训练数据前向传播，从bb_mc_01提取骨干特征（取全局平均池化后），收集所有样本的特征all_features [N, hidden_dim]（重要：必须使用bb_mc_01输出的特征，不是dp_mc_01的原始片段特征）；3. 使用sklearn.mixture.GaussianMixture重新拟合，通过BIC确定最佳聚类数k（搜索范围2-10），获得新聚类器；4. 为新聚类器生成所有训练样本的新聚类标签new_labels [N, n_segments]；5. 更新训练数据加载器中的标签：将新拟合的GMM赋值给self.model.dp_mc_01.gmm，并保存新标签到self.current_labels，在每个batch前用新标签替换dp_mc_01的输出；6. M步：固定聚类标签，使用标准反向传播更新网络参数，训练时使用E步更新的标签；7. 交替执行E步和M步直到收敛或达到最大迭代次数；8. 输出最终模型。注意：E步特征收集和GMM拟合在CPU上进行（sklearn要求），但标签生成后要转回GPU。",
+      "compatibility_rules": {
+        "requires": [
+          "lf_mc_01"
+        ],
+        "provides": [
+          "training_protocol"
+        ],
+        "compatible_with": [
+          "inf_mc_01"
+        ],
+        "incompatible_with": [
+          "ts_patchtst_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "inf_mc_01",
+      "name": "Mixture Adaptive Inference",
+      "category": "inference",
+      "framework": "MC-ANN",
+      "description": "混合自适应推理引擎。实现步骤：1. 设置model.eval()和torch.no_grad()；2. 对新输入序列应用dp_mc_01获得片段特征、聚类标签和标准化统计量（确保dp_mc_01中的GMM已经拟合，否则抛出异常）；3. 通过in_mc_01编码输入特征；4. 通过fe_mc_01进行分组自编码处理；5. 通过bb_mc_01进行混合注意力建模；6. 通过oh_mc_01计算注意力权重并融合各组预测，得到最终预测[batch, pred_len, n_vars]；7. 如果需要单变量预测（如OT），提取最后一维[:, :, -1]；8. 可选：输出模式权重用于可解释性分析；9. 返回预测结果。注意：推理时输入x和设备必须与训练时一致。",
+      "compatibility_rules": {
+        "requires": [
+          "ts_mc_01"
+        ],
+        "provides": [
+          "inference_engine"
+        ],
+        "compatible_with": [],
+        "incompatible_with": [
+          "inf_patchtst_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "dp_tmixer_01",
+      "name": "Multi-Scale Downsampling & Decomposition",
+      "category": "data_preprocessing",
+      "framework": "TimeMixer",
+      "description": "多尺度下采样 + 逐样本标准化 + 序列分解。实现步骤：1. 对原始序列做多尺度 AvgPool1d 下采样，得到 {X0...XM}；2. **逐样本、逐变量**标准化：对每个尺度 m，mean = X_m.mean(dim=1, keepdim=True) [batch,1,n_vars]，std = X_m.std(dim=1, keepdim=True) + 1e-6，x_norm = (X_m - mean) / std；3. 保存 scale_means[m] = mean.squeeze(1) [batch, n_vars]，scale_stds[m] = std.squeeze(1) [batch, n_vars]，堆叠为 [n_scales, batch, n_vars]；4. 对每个尺度的标准化序列做移动平均分解 trend/seasonal。**禁止使用 dim=(0,1) 的 batch 全局统计量**。",
+      "input_interface": {
+        "raw_series": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "n_vars"
+          ]
+        }
+      },
+      "output_interface": {
+        "multi_scale_series": {
+          "type": "float32",
+          "shape": [
+            "n_scales",
+            "batch",
+            "seq_len_m",
+            "n_vars"
+          ]
+        },
+        "trend_components": {
+          "type": "float32",
+          "shape": [
+            "n_scales",
+            "batch",
+            "seq_len_m",
+            "n_vars"
+          ]
+        },
+        "seasonal_components": {
+          "type": "float32",
+          "shape": [
+            "n_scales",
+            "batch",
+            "seq_len_m",
+            "n_vars"
+          ]
+        },
+        "scale_means": {
+          "type": "float32",
+          "shape": [
+            "n_scales",
+            "batch",
+            "n_vars"
+          ]
+        },
+        "scale_stds": {
+          "type": "float32",
+          "shape": [
+            "n_scales",
+            "batch",
+            "n_vars"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [],
+        "provides": [
+          "multiscale_decomp",
+          "norm_stats"
+        ],
+        "compatible_with": [
+          "in_tmixer_01",
+          "in_mc_01"
+        ],
+        "incompatible_with": []
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "in_tmixer_01",
+      "name": "Multi-Scale Embedding Interface",
+      "category": "input_interface",
+      "framework": "TimeMixer",
+      "description": "多尺度序列嵌入接口，将不同尺度的序列投影到统一隐藏空间。实现步骤：1. 输入多尺度序列集合 [n_scales, batch, seq_len_m, n_vars]；2. 为每个尺度创建独立的线性投影层：使用 nn.Linear(n_vars, d_model) 实现；3. 分别对每个尺度的序列进行投影，得到 [n_scales, batch, seq_len_m, d_model]；4. 添加可学习的尺度位置编码：使用 nn.Parameter(torch.randn(n_scales, 1, d_model))，通过广播机制添加到每个尺度的所有时间步；5. 输出多尺度特征表示 [n_scales, batch, seq_len_m, d_model]。",
+      "input_interface": {
+        "multi_scale_series": {
+          "type": "float32",
+          "shape": [
+            "n_scales",
+            "batch",
+            "seq_len_m",
+            "n_vars"
+          ]
+        }
+      },
+      "output_interface": {
+        "multi_scale_features": {
+          "type": "float32",
+          "shape": [
+            "n_scales",
+            "batch",
+            "seq_len_m",
+            "d_model"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "dp_tmixer_01"
+        ],
+        "provides": [
+          "embedded_multiscale"
+        ],
+        "compatible_with": [
+          "fe_tmixer_01",
+          "fe_mc_01"
+        ],
+        "incompatible_with": [
+          "in_itr_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "fe_tmixer_01",
+      "name": "Past-Decomposable Mixing (PDM) Layer",
+      "category": "feature_processor",
+      "framework": "TimeMixer",
+      "description": "过去可分解混合层，对不同尺度的季节和趋势分量分别进行混合。实现步骤：1. 输入多尺度特征 [n_scales, batch, seq_len_m, d_model] 和多尺度分解分量（趋势/季节），注意趋势和季节分量来自dp_tmixer_01，维度为 [n_scales, batch, seq_len_m, n_vars]，**必须在混合过程中使用这些分量**；2. 季节性混合（Bottom-Up）：从细粒度到粗粒度，创建新列表 seasonal_features，对于尺度0直接使用输入特征，对于尺度m（m≥1）：a) 获取目标长度 target_len = embedded_multiscale[m].shape[1]；b) 将细粒度特征 seasonal_features[m-1] 从 [batch, seq_len_prev, d_model] 转换为 [batch, d_model, seq_len_prev] 格式，使用 F.interpolate(..., size=target_len, mode='linear', align_corners=False) 上采样到目标长度，再转换回 [batch, target_len, d_model]；c) **使用独立的 MLP（每个尺度一个，通过 nn.ModuleList 创建 n_scales-1 个）** 处理上采样后的特征，MLP 结构为 nn.Sequential(nn.Linear(d_model, d_model), nn.ReLU())；d) 创建新张量并添加到列表：seasonal_features.append(embedded_multiscale[m] + mixed)；3. 趋势性混合（Top-Down）：从粗粒度到细粒度，创建新列表 trend_features，对于最粗尺度直接使用输入特征，对于其他尺度：a) 获取当前尺度长度 curr_len = embedded_multiscale[m].shape[1]；b) 从粗粒度特征 trend_features[0] 中获取长度 next_len，其形状为 [batch, next_len, d_model]；c) 将粗粒度特征转换为 [batch, d_model, next_len] 格式；d) 计算池化大小 pool_size = next_len // curr_len，使用 F.avg_pool1d(..., kernel_size=pool_size, stride=pool_size) 下采样；e) 如果下采样后长度仍不匹配 curr_len，使用 F.interpolate 再次调整；f) 将下采样后的特征转换回 [batch, curr_len, d_model] 格式；g) **使用独立的 MLP（每个尺度一个，通过 nn.ModuleList 创建 n_scales-1 个）** 处理下采样后的特征；h) 创建新张量 trend_features.insert(0, embedded_multiscale[m] + mixed)；4. 跨变量信息交换：对每个尺度使用 nn.Linear(d_model, d_model) 处理，保持形状 [batch, seq_len, d_model]；5. 合并季节和趋势：combined = (seasonal_weight * seasonal_features[m] + trend_weight * trend_features[m]) / total_weight；6. 堆叠所有尺度输出 [n_scales, batch, seq_len_m, d_model]。重要提示：所有张量更新操作都必须创建新张量，禁止使用 in-place 操作。必须在混合过程中使用输入的 multiscale_trend 和 multiscale_seasonal 分量来指导特征处理。",
+      "input_interface": {
+        "multi_scale_features": {
+          "type": "float32",
+          "shape": [
+            "n_scales",
+            "batch",
+            "seq_len_m",
+            "d_model"
+          ]
+        },
+        "trend_components": {
+          "type": "float32",
+          "shape": [
+            "n_scales",
+            "batch",
+            "seq_len_m",
+            "n_vars"
+          ]
+        },
+        "seasonal_components": {
+          "type": "float32",
+          "shape": [
+            "n_scales",
+            "batch",
+            "seq_len_m",
+            "n_vars"
+          ]
+        }
+      },
+      "output_interface": {
+        "mixed_features": {
+          "type": "float32",
+          "shape": [
+            "n_scales",
+            "batch",
+            "seq_len_m",
+            "d_model"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "in_tmixer_01"
+        ],
+        "provides": [
+          "pdm_processed"
+        ],
+        "compatible_with": [
+          "bb_tmixer_01",
+          "bb_mc_01"
+        ],
+        "incompatible_with": [
+          "fe_itr_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "bb_tmixer_01",
+      "name": "Stacked PDM Backbone",
+      "category": "backbone_core",
+      "framework": "TimeMixer",
+      "description": "堆叠的多层PDM骨干网络。实现步骤：1. 输入多尺度特征 [n_scales, batch, seq_len_m, d_model] 以及从dp_tmixer_01传来的原始分解分量（趋势和季节），维度均为 [n_scales, batch, seq_len_m, n_vars]；2. 堆叠L个PDM层（L默认2-4），每层包含：a) 序列分解：对当前层的多尺度特征进行重新分解，使用移动平均提取趋势分量，得到新的趋势和季节分量；b) 季节性混合：使用新的季节分量进行Bottom-Up混合；c) 趋势性混合：使用新的趋势分量进行Top-Down混合；d) 跨变量信息交换；e) 残差连接：output = input + processed；3. 每层后使用 nn.LayerNorm(d_model) 进行层归一化，作用于特征维度 d_model，保持 batch 和 seq_len 维度不变；4. 输出经过L层混合的多尺度特征 [n_scales, batch, seq_len_m, d_model]。",
+      "input_interface": {
+        "mixed_features": {
+          "type": "float32",
+          "shape": [
+            "n_scales",
+            "batch",
+            "seq_len_m",
+            "d_model"
+          ]
+        },
+        "trend_components": {
+          "type": "float32",
+          "shape": [
+            "n_scales",
+            "batch",
+            "seq_len_m",
+            "n_vars"
+          ]
+        },
+        "seasonal_components": {
+          "type": "float32",
+          "shape": [
+            "n_scales",
+            "batch",
+            "seq_len_m",
+            "n_vars"
+          ]
+        }
+      },
+      "output_interface": {
+        "backbone_output": {
+          "type": "float32",
+          "shape": [
+            "n_scales",
+            "batch",
+            "seq_len_m",
+            "d_model"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "fe_tmixer_01"
+        ],
+        "provides": [
+          "multiscale_backbone"
+        ],
+        "compatible_with": [
+          "oh_tmixer_01",
+          "oh_general_01"
+        ],
+        "incompatible_with": [
+          "bb_itr_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "oh_tmixer_01",
+      "name": "Future Multipredictor Mixing (FMM) Head",
+      "category": "output_head",
+      "framework": "TimeMixer",
+      "description": "未来多预测器混合输出头（逐样本反归一化）。实现步骤：1. 输入多尺度骨干特征 [n_scales, batch, seq_len_m, d_model] 和 norm_stats [n_scales, batch, 2, n_vars]；2. 每个尺度先 adaptive_avg_pool1d 聚合为 [batch, d_model]，再 Linear(d_model, pred_len*n_vars) 得到 [batch, pred_len, n_vars]；3. 用可学习尺度权重加权求和；4. **逐样本反归一化**：finest_mean = norm_stats[0, :, 0, :].unsqueeze(1) [batch,1,n_vars]，finest_std = norm_stats[0, :, 1, :].unsqueeze(1)；pred = pred * finest_std + finest_mean；5. 输出 forecast_full [batch, pred_len, n_vars] 与 forecast_target [batch, pred_len, 1]。",
+      "input_interface": {
+        "backbone_output": {
+          "type": "float32",
+          "shape": [
+            "n_scales",
+            "batch",
+            "seq_len_m",
+            "d_model"
+          ]
+        },
+        "norm_stats": {
+          "type": "float32",
+          "shape": [
+            "n_scales",
+            "batch",
+            "2",
+            "n_vars"
+          ]
+        }
+      },
+      "output_interface": {
+        "forecast_full": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "n_vars"
+          ]
+        },
+        "forecast_target": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "1"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "bb_tmixer_01"
+        ],
+        "provides": [
+          "forecast_output"
+        ],
+        "compatible_with": [
+          "lf_tmixer_01",
+          "lf_general_01"
+        ],
+        "incompatible_with": [
+          "oh_itr_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "lf_tmixer_01",
+      "name": "Multi-Scale Weighted Loss",
+      "category": "loss_function",
+      "framework": "TimeMixer",
+      "description": "基于 OT 的多尺度 MSE 损失。实现步骤：1. 输入 predictions [batch, pred_len, n_vars]、targets [batch, pred_len]；2. pred_ot = predictions[..., -1]；3. base_loss = F.mse_loss(pred_ot, targets)；4. 可选多尺度池化损失（对 pred_ot 与 targets 做 avg_pool1d 后计算 MSE）；5. 加权求和输出标量。**只对 OT 计算，不要对全部变量计算**。",
+      "input_interface": {
+        "predictions": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "n_vars"
+          ]
+        },
+        "targets": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len"
+          ]
+        }
+      },
+      "output_interface": {
+        "loss": {
+          "type": "float32",
+          "shape": []
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "oh_tmixer_01"
+        ],
+        "provides": [
+          "training_loss"
+        ],
+        "compatible_with": [
+          "ts_tmixer_01",
+          "ts_general_01"
+        ],
+        "incompatible_with": [
+          "lf_itr_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "ts_tmixer_01",
+      "name": "Progressive Scale Training Strategy",
+      "category": "training_strategy",
+      "framework": "TimeMixer",
+      "description": "TimeMixer 训练策略（简化）。实现步骤：1. Adam（lr 0.001）；2. 使用所有尺度，**不启用渐进式尺度训练**；3. 5 个 epoch（调优）或 30 个 epoch（最终）；4. 基于内部验证 MSE 早停（patience 3）；5. 梯度裁剪 max_norm=1.0。**forward 只返回 (forecast_full, forecast_target)，不要返回 active_scales**。",
+      "compatibility_rules": {
+        "requires": [
+          "lf_tmixer_01"
+        ],
+        "provides": [
+          "training_protocol"
+        ],
+        "compatible_with": [
+          "inf_tmixer_01",
+          "inf_general_01"
+        ],
+        "incompatible_with": [
+          "ts_itr_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "inf_tmixer_01",
+      "name": "Multi-Scale Inference Engine",
+      "category": "inference",
+      "framework": "TimeMixer",
+      "description": "多尺度推理引擎。实现步骤：1. 对输入序列应用dp_tmixer_01的多尺度下采样和标准化；2. 前向传播通过各层；3. 通过oh_tmixer_01的多预测器混合得到预测；4. 使用dp_tmixer_01保存的统计量进行反标准化；5. 输出最终预测。",
+      "compatibility_rules": {
+        "requires": [
+          "ts_tmixer_01"
+        ],
+        "provides": [
+          "inference_engine"
+        ],
+        "compatible_with": [],
+        "incompatible_with": [
+          "inf_itr_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "dp_itr_01",
+      "name": "Reversible Instance Normalization",
+      "category": "data_preprocessing",
+      "framework": "iTransformer",
+      "description": "可逆实例归一化，包含所有标准化操作。实现步骤：1. 对每个变量独立计算均值和标准差（沿时间维度），使用torch.mean和torch.std；2. 计算时使用.detach()切断梯度传播：mean = x.mean(dim=1, keepdim=True).detach()；3. 应用z-score标准化：x_norm = (x - mean) / (std + 1e-5)；4. 保存每个变量的统计量 [batch, n_vars, 2] 用于后续反标准化；5. 输出标准化后的序列和统计信息。**反标准化实现**：a) 输入为 (x_norm, stats)，其中 stats 形状为 [batch, n_vars, 2]；b) 提取均值和标准差：mean = stats[..., 0], std = stats[..., 1]；c) **支持广播**：mean和std会自动广播到 x_norm 的时间维度（如 pred_len），无需手动扩展 stats 维度；d) 移除可学习参数：x_temp = (x_norm - beta) / gamma；e) 恢复原始尺度：x_original = x_temp * (std + eps) + mean。注意：在反标准化时，stats 始终保持 [batch, n_vars, 2] 形状，通过广播机制匹配预测序列 [batch, pred_len, n_vars] 的维度。",
+      "input_interface": {
+        "raw_series": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "n_vars"
+          ]
+        }
+      },
+      "output_interface": {
+        "normalized_series": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "n_vars"
+          ]
+        },
+        "norm_stats": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "2"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [],
+        "provides": [
+          "normalized_multivariate",
+          "norm_stats"
+        ],
+        "compatible_with": [
+          "in_itr_01",
+          "in_tmixer_01"
+        ],
+        "incompatible_with": [
+          "dp_mc_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "in_itr_01",
+      "name": "Data Embedding Inverted",
+      "category": "input_interface",
+      "framework": "iTransformer",
+      "description": "变量标记嵌入接口，将每个变量的完整时间序列独立嵌入为token。实现步骤：1. 输入标准化后的序列 [batch, seq_len, n_vars]；2. 转置为 [batch, n_vars, seq_len]；3. 应用线性投影：使用共享的 nn.Linear(seq_len, d_model) 将每个变量的序列长度映射到d_model维度，得到 [batch, n_vars, d_model]；4. 官方实现中不使用位置编码，因为时间顺序已隐含在神经元排列中[citation:5][citation:6][citation:10]；5. 输出形状变为 [batch, n_vars, d_model]，每个变量成为一个token。注意：官方实现使用共享的线性层，而非为每个变量创建独立投影层[citation:7]。",
+      "input_interface": {
+        "normalized_series": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "n_vars"
+          ]
+        }
+      },
+      "output_interface": {
+        "variate_tokens": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "d_model"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "dp_itr_01"
+        ],
+        "provides": [
+          "variate_centric_tokens"
+        ],
+        "compatible_with": [
+          "fe_itr_01"
+        ],
+        "incompatible_with": [
+          "in_tmixer_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "fe_itr_01",
+      "name": "Cross-Variate Attention Layer",
+      "category": "feature_processor",
+      "framework": "iTransformer",
+      "description": "跨变量注意力层，在变量维度应用多头自注意力，捕捉变量间依赖关系[citation:4][citation:5]。实现步骤：1. 输入变量标记 [batch, n_vars, d_model]；2. 应用层归一化：LayerNorm(d_model)，使用nn.LayerNorm；3. 应用多头自注意力：nn.MultiheadAttention(d_model, n_heads, batch_first=True, dropout=dropout)，注意力矩阵形状为 [batch, n_vars, n_vars]；4. 残差连接：output = input + attn_output；5. 输出形状 [batch, n_vars, d_model]。官方实现中注意力图可解释变量相关性[citation:5][citation:6]。",
+      "input_interface": {
+        "variate_tokens": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "d_model"
+          ]
+        }
+      },
+      "output_interface": {
+        "attended_tokens": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "d_model"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "in_itr_01"
+        ],
+        "provides": [
+          "cross_variate_features"
+        ],
+        "compatible_with": [
+          "bb_itr_01"
+        ],
+        "incompatible_with": [
+          "fe_tmixer_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "bb_itr_01",
+      "name": "Stacked iTransformer Backbone",
+      "category": "backbone_core",
+      "framework": "iTransformer",
+      "description": "堆叠的多层iTransformer骨干网络，包含L个Transformer块[citation:7]。实现步骤：1. 输入 [batch, n_vars, d_model]；2. 堆叠L个块（L默认2-4），每块包含：a) 层归一化：nn.LayerNorm(d_model)；b) 多头自注意力：nn.MultiheadAttention（同fe_itr_01）；c) 残差连接；d) 层归一化；e) 前馈网络：MLP(d_model, 4*d_model, d_model) 使用nn.Linear和激活函数（GELU）；f) 残差连接；3. 所有块共享相同的组件设计，参数独立；4. 可选的最终层归一化：在堆叠后添加一个LayerNorm[citation:7]；5. 输出形状 [batch, n_vars, d_model]。注意：官方实现使用标准的TransformerEncoderLayer，但明确在变量维度上操作。",
+      "input_interface": {
+        "attended_tokens": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "d_model"
+          ]
+        }
+      },
+      "output_interface": {
+        "backbone_output": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "d_model"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "fe_itr_01"
+        ],
+        "provides": [
+          "high_level_variate_features"
+        ],
+        "compatible_with": [
+          "oh_itr_01"
+        ],
+        "incompatible_with": [
+          "bb_tmixer_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "oh_itr_01",
+      "name": "Variate-Wise Projection Head",
+      "category": "output_head",
+      "framework": "iTransformer",
+      "description": "变量独立的投影输出头，将隐藏表示映射到预测序列。实现步骤：1. 输入骨干输出 [batch, n_vars, d_model]；2. 应用线性投影：使用共享的 nn.Linear(d_model, pred_len) 将特征映射到预测长度，得到 [batch, n_vars, pred_len]；3. 转置得到 [batch, pred_len, n_vars]；4. **反标准化**：调用 dp_itr_01 的 denorm 模式，传入 (预测序列, norm_stats)，其中 norm_stats 保持 [batch, n_vars, 2] 形状，通过广播机制自动匹配 pred_len 维度；5. 输出最终预测 [batch, pred_len, n_vars]。注意：官方实现使用共享的线性层，并对输出进行切片处理以处理维度不匹配：`output = projection[:, :, :n_vars]`。",
+      "input_interface": {
+        "backbone_output": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "d_model"
+          ]
+        },
+        "norm_stats": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "2"
+          ],
+          "optional": true
+        }
+      },
+      "output_interface": {
+        "forecast": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "n_vars"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "bb_itr_01"
+        ],
+        "provides": [
+          "forecast_output"
+        ],
+        "compatible_with": [
+          "lf_itr_01",
+          "lf_general_01"
+        ],
+        "incompatible_with": [
+          "oh_tmixer_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "lf_itr_01",
+      "name": "Variable-Wise MSE Loss",
+      "category": "loss_function",
+      "framework": "iTransformer",
+      "description": "基于 OT 的 MSE 损失。实现步骤：1. 输入 predictions [batch, pred_len, n_vars]、targets [batch, pred_len]；2. pred_ot = predictions[..., -1]；3. loss = F.mse_loss(pred_ot, targets)；4. 输出标量。**不要对全部变量计算损失，也不要使用可学习变量权重**。",
+      "input_interface": {
+        "predictions": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "n_vars"
+          ]
+        },
+        "targets": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len"
+          ]
+        }
+      },
+      "output_interface": {
+        "loss": {
+          "type": "float32",
+          "shape": []
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "oh_itr_01"
+        ],
+        "provides": [
+          "training_loss"
+        ],
+        "compatible_with": [
+          "ts_itr_01",
+          "ts_general_01"
+        ],
+        "incompatible_with": [
+          "lf_tmixer_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "ts_itr_01",
+      "name": "Inverted Transformer Training Strategy",
+      "category": "training_strategy",
+      "framework": "iTransformer",
+      "description": "iTransformer 训练策略。实现步骤：1. Adam（lr 0.001）；2. 学习率预热 3 个 epoch 后余弦退火（**warmup=3，不是 30**）；3. 梯度裁剪 max_norm=1.0；4. 基于内部验证损失早停（patience 3）；5. 30 个 epoch（最终）。",
+      "compatibility_rules": {
+        "requires": [
+          "lf_itr_01"
+        ],
+        "provides": [
+          "training_protocol"
+        ],
+        "compatible_with": [
+          "inf_itr_01",
+          "inf_general_01"
+        ],
+        "incompatible_with": [
+          "ts_tmixer_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "inf_itr_01",
+      "name": "Inverted Inference Engine",
+      "category": "inference",
+      "framework": "iTransformer",
+      "description": "iTransformer专用推理引擎。实现步骤：1. 输入预处理：应用dp_itr_01的标准化，获得标准化序列和统计量 [batch, n_vars, 2]；2. 前向传播通过in_itr_01、fe_itr_01、bb_itr_01；3. 通过oh_itr_01生成预测 [batch, pred_len, n_vars]；4. **反标准化**：调用 dp_itr_01 的 denorm 模式，传入 (预测序列, 原始统计量)，统计量保持 [batch, n_vars, 2] 形状，通过广播机制匹配 pred_len 维度；5. 支持批量推理和实时预测；6. 可选的变量数量泛化：训练时变量数为N，推理时可处理不同数量的变量。",
+      "compatibility_rules": {
+        "requires": [
+          "ts_itr_01"
+        ],
+        "provides": [
+          "inference_engine"
+        ],
+        "compatible_with": [],
+        "incompatible_with": [
+          "inf_tmixer_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "dp_tsn_01",
+      "name": "Multi-Period 2D Transformation with Normalization",
+      "category": "data_preprocessing",
+      "framework": "TimesNet",
+      "description": "基于FFT的多周期检测和2D变换预处理，包含所有标准化操作。实现步骤：1. 输入原始序列 [batch, seq_len, n_vars]；2. 应用可逆实例归一化（RevIN风格）：沿时间维度计算每个变量的均值和标准差，使用 .detach() 切断梯度，进行标准化处理，保存统计量 [batch, n_vars, 2] 用于后续反标准化；3. 使用快速傅里叶变换检测主要周期：xf = torch.fft.rfft(x, dim=1)，计算振幅 amplitude = torch.abs(xf).mean(dim=2).mean(dim=0)，将直流分量 amplitude[0] 置0避免干扰；4. 选择振幅最高的 top_k 个频率（k默认5），得到周期长度 period = seq_len // (freq_index + 1)，使用 torch.clamp 确保周期不小于2；5. 对每个选中的周期，将标准化后的序列重塑为2D张量：n_periods = seq_len // period，period_data = x_norm[:, :period * n_periods, :]，x_2d = period_data.reshape(batch, n_periods, period, n_vars).permute(0, 3, 1, 2)，得到 [batch, n_vars, n_periods, period]；6. **统一维度**：由于不同周期的 n_periods 和 period 可能不同，需要先计算所有周期中的最大 n_periods 和最大 period，然后对每个周期张量使用零填充（F.pad）统一到相同尺寸；7. 堆叠所有周期：multi_period_2d = torch.stack(padded_tensors, dim=1)，得到 [batch, top_k, n_vars, max_n_periods, max_period_len]；8. 如果有效周期数量少于 top_k，用零张量填充到 top_k；9. 输出：统一尺寸后的多周期2D张量 [batch, top_k, n_vars, max_n_periods, max_period_len]，周期列表 [top_k]，周期振幅 [batch, top_k]，标准化统计量 [batch, n_vars, 2]。注意：所有标准化操作在此组件完成，允许使用torch.fft.rfft、torch.topk、torch.nn.functional.pad等标准函数。",
+      "input_interface": {
+        "raw_series": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "n_vars"
+          ]
+        }
+      },
+      "output_interface": {
+        "multi_period_2d": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "top_k",
+            "n_vars",
+            "max_n_periods",
+            "max_period_len"
+          ]
+        },
+        "periods": {
+          "type": "int32",
+          "shape": [
+            "top_k"
+          ]
+        },
+        "period_amplitudes": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "top_k"
+          ]
+        },
+        "norm_stats": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "2"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [],
+        "provides": [
+          "2d_multiperiod",
+          "norm_stats",
+          "period_info"
+        ],
+        "compatible_with": [
+          "in_tsn_01",
+          "in_scinet_01"
+        ],
+        "incompatible_with": [
+          "dp_itr_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "in_tsn_01",
+      "name": "2D Multi-Period Input Interface",
+      "category": "input_interface",
+      "framework": "TimesNet",
+      "description": "处理多周期2D表示的输入接口。实现步骤：1. 输入多周期2D张量 [batch, top_k, n_vars, n_periods, period_len]；2. 对每个周期独立应用嵌入层：将n_vars维度投影到d_model，可通过线性层 Linear(n_vars, d_model) 实现；3. 维度重排：将周期维度和时间维度合并，得到 [batch, top_k, d_model, n_periods * period_len] 或保持分离便于后续2D卷积；4. 输出形状可选 [batch, top_k, d_model, n_periods, period_len] 或 [batch, top_k * d_model, n_periods, period_len]；5. 保留周期振幅信息供后续自适应聚合使用。",
+      "input_interface": {
+        "multi_period_2d": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "top_k",
+            "n_vars",
+            "n_periods",
+            "period_len"
+          ]
+        }
+      },
+      "output_interface": {
+        "embedded_2d": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "top_k",
+            "d_model",
+            "n_periods",
+            "period_len"
+          ]
+        },
+        "period_amplitudes": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "top_k"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "dp_tsn_01"
+        ],
+        "provides": [
+          "embedded_multiperiod"
+        ],
+        "compatible_with": [
+          "fe_tsn_01",
+          "fe_scinet_01"
+        ],
+        "incompatible_with": [
+          "in_itr_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "fe_tsn_01",
+      "name": "Inception-Style 2D Convolutional Processor",
+      "category": "feature_processor",
+      "framework": "TimesNet",
+      "description": "使用多尺度2D卷积核捕捉周期内和周期间变化，基于Inception模块设计。实现步骤：1. 输入嵌入后的2D特征 [batch, top_k, d_model, n_periods, period_len]；2. 对每个周期独立应用Inception-style卷积块，可使用nn.ModuleList管理k个并行卷积器；3. 每个卷积块包含多个不同尺度的2D卷积核（如1x3、3x1、3x3等），使用nn.Conv2d实现；4. 应用批归一化 nn.BatchNorm2d 和 GELU 激活函数；5. 多尺度特征融合：将不同卷积核的输出在通道维度拼接后通过1x1卷积降维；6. 输出形状 [batch, top_k, d_model, n_periods, period_len]；7. 保留周期振幅信息。可参考官方实现中的 Inception_Block_V1。",
+      "input_interface": {
+        "embedded_2d": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "top_k",
+            "d_model",
+            "n_periods",
+            "period_len"
+          ]
+        },
+        "period_amplitudes": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "top_k"
+          ]
+        }
+      },
+      "output_interface": {
+        "conv_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "top_k",
+            "d_model",
+            "n_periods",
+            "period_len"
+          ]
+        },
+        "period_amplitudes": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "top_k"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "in_tsn_01"
+        ],
+        "provides": [
+          "multiscale_2d_features"
+        ],
+        "compatible_with": [
+          "bb_tsn_01",
+          "bb_scinet_01"
+        ],
+        "incompatible_with": [
+          "fe_itr_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "bb_tsn_01",
+      "name": "Stacked TimesBlock Backbone",
+      "category": "backbone_core",
+      "framework": "TimesNet",
+      "description": "堆叠多个TimesBlock的骨干网络，每层包含2D卷积和自适应聚合。实现步骤：1. 输入特征 [batch, top_k, d_model, n_periods, period_len] 和周期振幅；2. 堆叠L个TimesBlock（L默认2-4），每个TimesBlock包含：a) 对每个周期独立应用2D卷积（同fe_tsn_01）；b) 将各周期输出重塑回1D序列 [batch, top_k, d_model, n_periods * period_len]；c) 基于周期振幅计算softmax权重：weights = softmax(period_amplitudes, dim=1)；d) 加权融合各周期结果：fused = Σ(weights[:, i, None, None] * output_i)；e) 残差连接：将融合后的结果与原始输入（重塑为1D）相加；3. 输出形状 [batch, d_model, seq_len]（融合后）或保留多周期格式供下一层使用。",
+      "input_interface": {
+        "conv_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "top_k",
+            "d_model",
+            "n_periods",
+            "period_len"
+          ]
+        },
+        "period_amplitudes": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "top_k"
+          ]
+        }
+      },
+      "output_interface": {
+        "backbone_output": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "d_model",
+            "seq_len"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "fe_tsn_01"
+        ],
+        "provides": [
+          "processed_temporal_features"
+        ],
+        "compatible_with": [
+          "oh_tsn_01",
+          "oh_general_01"
+        ],
+        "incompatible_with": [
+          "bb_itr_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "oh_tsn_01",
+      "name": "Multi-Period Projection Head with Denormalization",
+      "category": "output_head",
+      "framework": "TimesNet",
+      "description": "将骨干网络输出投影到预测序列，并应用反标准化。实现步骤：1. 输入骨干输出 [batch, d_model, seq_len]（注意：seq_len可能是原始seq_len或seq_len+pred_len，取决于训练策略）；2. 应用线性投影：Linear(d_model, n_vars) 将特征映射回变量空间，得到 [batch, n_vars, seq_len]；3. 转置得到 [batch, seq_len, n_vars]；4. 提取未来预测部分：如果输入包含pred_len，则取最后pred_len个时间步；否则通过额外线性层生成pred_len长度；5. 反标准化：使用dp_tsn_01提供的norm_stats，通过 inverse_transform 恢复原始数据尺度；6. 输出最终预测 [batch, pred_len, n_vars]。",
+      "input_interface": {
+        "backbone_output": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "d_model",
+            "seq_len"
+          ]
+        },
+        "norm_stats": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "2"
+          ]
+        }
+      },
+      "output_interface": {
+        "forecast": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "n_vars"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "bb_tsn_01"
+        ],
+        "provides": [
+          "forecast_output"
+        ],
+        "compatible_with": [
+          "lf_tsn_01",
+          "lf_general_01"
+        ],
+        "incompatible_with": [
+          "oh_itr_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "lf_tsn_01",
+      "name": "Period-Aware Loss Function",
+      "category": "loss_function",
+      "framework": "TimesNet",
+      "description": "基于 OT 的标准 MSE 损失。实现步骤：1. 输入 predictions [batch, pred_len, n_vars]、targets [batch, pred_len]；2. pred_ot = predictions[..., -1]；3. loss = F.mse_loss(pred_ot, targets)；4. 输出标量。**周期损失可选，默认关闭；不要对全部变量计算**。",
+      "input_interface": {
+        "predictions": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "n_vars"
+          ]
+        },
+        "targets": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len"
+          ]
+        }
+      },
+      "output_interface": {
+        "loss": {
+          "type": "float32",
+          "shape": []
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "oh_tsn_01"
+        ],
+        "provides": [
+          "training_loss"
+        ],
+        "compatible_with": [
+          "ts_tsn_01",
+          "ts_general_01"
+        ],
+        "incompatible_with": [
+          "lf_itr_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "ts_tsn_01",
+      "name": "TimesNet Training Strategy",
+      "category": "training_strategy",
+      "framework": "TimesNet",
+      "description": "TimesNet专用训练策略。实现步骤：1. 支持长期预测的序列扩增：在embedding后将序列长度扩充为seq_len + pred_len，用于迭代式预测优化；2. 采用学习率预热和余弦退火调度；3. 梯度裁剪防止梯度爆炸；4. 早停机制基于验证损失；5. 支持混合精度训练加速；6. 可选的渐进式训练：从简单周期开始逐步引入复杂周期。",
+      "compatibility_rules": {
+        "requires": [
+          "lf_tsn_01"
+        ],
+        "provides": [
+          "training_protocol"
+        ],
+        "compatible_with": [
+          "inf_tsn_01",
+          "inf_general_01"
+        ],
+        "incompatible_with": [
+          "ts_itr_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "inf_tsn_01",
+      "name": "TimesNet Inference Engine",
+      "category": "inference",
+      "framework": "TimesNet",
+      "description": "TimesNet专用推理引擎。实现步骤：1. 输入预处理：应用dp_tsn_01的标准化和2D变换；2. 前向传播通过in_tsn_01、fe_tsn_01、bb_tsn_01；3. 通过oh_tsn_01生成预测并进行反标准化；4. 支持多周期自适应聚合；5. 可选的置信度估计基于周期振幅；6. 支持批处理推理。",
+      "compatibility_rules": {
+        "requires": [
+          "ts_tsn_01"
+        ],
+        "provides": [
+          "inference_engine"
+        ],
+        "compatible_with": [],
+        "incompatible_with": [
+          "inf_itr_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "dp_fretts_01",
+      "name": "Domain Conversion with RevIN Normalization",
+      "category": "data_preprocessing",
+      "framework": "FreTS",
+      "description": "时域到频域的转换预处理，包含RevIN标准化操作。实现步骤：1. 输入原始序列 [batch, seq_len, n_vars]；2. 应用RevIN可逆实例归一化：计算每个样本每个变量的均值mean = x.mean(dim=1, keepdim=True) 和标准差 std = x.std(dim=1, keepdim=True) + 1e-5，执行标准化 x_norm = (x - mean) / std；3. 可学习的仿射变换：创建 affine_weight 和 affine_bias，形状为 [1, 1, n_vars]，执行 x_norm = x_norm * affine_weight + affine_bias；4. 保存标准化统计量：将 mean 和 std 拼接为 norm_stats = torch.stack([mean.squeeze(1), std.squeeze(1)], dim=-1)，形状 [batch, n_vars, 2]；5. 对标准化后的数据应用快速傅里叶变换：x_fft = torch.fft.rfft(x_norm, dim=1, norm='ortho')，得到复数频域表示 [batch, freq_bins, n_vars]，其中 freq_bins = seq_len // 2 + 1；6. 分离实部和虚部：x_real = x_fft.real, x_imag = x_fft.imag；7. 输出：频域复数表示 [batch, freq_bins, n_vars]（complex64）、实部 [batch, freq_bins, n_vars]（float32）、虚部 [batch, freq_bins, n_vars]（float32），以及标准化统计量 [batch, n_vars, 2]。重要实现约束：所有操作必须可微分支持反向传播；必须保存每个样本的mean和std用于后续反标准化；std添加1e-5防止除零；affine_weight和affine_bias必须是可学习参数；FFT必须使用'ortho'范数以保持能量守恒；所有输出张量必须与输入在同一设备上。",
+      "input_interface": {
+        "raw_series": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "n_vars"
+          ]
+        }
+      },
+      "output_interface": {
+        "freq_complex": {
+          "type": "complex64",
+          "shape": [
+            "batch",
+            "freq_bins",
+            "n_vars"
+          ]
+        },
+        "freq_real": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "freq_bins",
+            "n_vars"
+          ]
+        },
+        "freq_imag": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "freq_bins",
+            "n_vars"
+          ]
+        },
+        "norm_stats": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "2"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [],
+        "provides": [
+          "frequency_representation",
+          "norm_stats"
+        ],
+        "compatible_with": [
+          "in_fretts_01",
+          "in_wpmixer_01"
+        ],
+        "incompatible_with": [
+          "dp_tsn_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "in_fretts_01",
+      "name": "Token Embedding Interface",
+      "category": "input_interface",
+      "framework": "FreTS",
+      "description": "频域特征嵌入接口，将输入映射到高维表示空间。实现步骤：1. 输入频域表示的实部和虚部 [batch, freq_bins, n_vars]；2. 创建可学习的嵌入参数：token_emb = nn.Parameter(torch.randn(1, n_vars, freq_bins, embed_size) * 0.02)，embed_size 默认64；3. 频域特征重排：将输入从 [batch, freq_bins, n_vars] 转换为 [batch, n_vars, freq_bins]；4. 嵌入计算：embedded_real = x_real.unsqueeze(-1) * token_emb, embedded_imag = x_imag.unsqueeze(-1) * token_emb，然后相加 embedded = embedded_real + embedded_imag，得到 [batch, n_vars, freq_bins, embed_size]；5. 输出形状 [batch, n_vars, freq_bins, embed_size]。重要实现约束：嵌入参数必须与输入相乘而不是相加，以保持频域特征的幅度信息；嵌入参数使用0.02的小值初始化避免梯度爆炸；必须同时处理实部和虚部并相加；输出必须保持 [batch, n_vars, freq_bins, embed_size] 的顺序以便后续处理。",
+      "input_interface": {
+        "freq_real": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "freq_bins",
+            "n_vars"
+          ]
+        },
+        "freq_imag": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "freq_bins",
+            "n_vars"
+          ]
+        }
+      },
+      "output_interface": {
+        "embedded_freq": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "freq_bins",
+            "embed_size"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "dp_fretts_01"
+        ],
+        "provides": [
+          "frequency_embeddings"
+        ],
+        "compatible_with": [
+          "fe_fretts_01",
+          "fe_wpmixer_01"
+        ],
+        "incompatible_with": [
+          "in_itr_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "fe_fretts_01",
+      "name": "Complex Frequency MLP Processor",
+      "category": "feature_processor",
+      "framework": "FreTS",
+      "description": "复数频域MLP处理器，使用ComplexLinear层对实部和虚部分别应用可学习的变换。实现步骤：1. 输入嵌入后的频域特征 [batch, n_vars, freq_bins, embed_size]，支持复数输入自动分离实虚部；2. 定义ComplexLinear层：包含 real_weight, imag_weight, real_bias, imag_bias，使用标准差0.01初始化；3. 重塑输入为二维 [batch*n_vars*freq_bins, embed_size] 进行矩阵运算；4. 复数线性变换：output_real = x_real @ real_weight.T - x_imag @ imag_weight.T + real_bias, output_imag = x_real @ imag_weight.T + x_imag @ real_weight.T + imag_bias；5. 对输出进行数值裁剪：torch.clamp(output, -10, 10) 提高稳定性；6. 重塑回 [batch, n_vars, freq_bins, embed_size]；7. 应用层归一化到实部：self.layer_norm(output_real.reshape(-1, embed_size))；8. 稀疏正则化：计算幅度 magnitude = sqrt(output_real**2 + output_imag**2 + 1e-8) 和相位 phase = atan2(output_imag + 1e-8, output_real + 1e-8)，对幅度应用 softshrink(lambd=0.001)，然后重建复数 output = torch.polar(magnitude_shrunk, phase)；9. 输出处理后的复数频域特征，形状 [batch, n_vars, freq_bins, embed_size]。重要实现约束：必须正确实现复数乘法规则；softshrink阈值使用0.001防止梯度消失；必须添加数值稳定性处理如epsilon和梯度裁剪。",
+      "input_interface": {
+        "embedded_freq": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "freq_bins",
+            "embed_size"
+          ]
+        }
+      },
+      "output_interface": {
+        "processed_freq": {
+          "type": "complex64",
+          "shape": [
+            "batch",
+            "n_vars",
+            "freq_bins",
+            "embed_size"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "in_fretts_01"
+        ],
+        "provides": [
+          "frequency_processed"
+        ],
+        "compatible_with": [
+          "bb_fretts_01",
+          "bb_wpmixer_01"
+        ],
+        "incompatible_with": [
+          "fe_tmixer_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "bb_fretts_01",
+      "name": "Stacked Frequency MLP Backbone",
+      "category": "backbone_core",
+      "framework": "FreTS",
+      "description": "堆叠的频域MLP骨干网络，包含变量维度和频率维度的双轴处理。实现步骤：1. 输入处理后的复数频域特征 [batch, n_vars, freq_bins, embed_size]；2. 存储原始嵌入作为残差连接的输入；3. 对每一层（默认1层）：a) 变量维度处理（MLP_channel）：将张量置换为 [batch, freq_bins, n_vars, embed_size]，沿变量维度应用fe_fretts_01处理；b) 频率维度处理（MLP_temporal）：将张量置换回 [batch, n_vars, freq_bins, embed_size]，沿频率维度应用fe_fretts_01处理；c) 残差连接：使用复数加法 x = x_processed + 0.1 * residual；d) 层归一化：对实部应用 nn.LayerNorm；4. 输出形状 [batch, n_vars, freq_bins, embed_size]。重要实现约束：必须分别处理变量维度和频率维度；残差连接使用0.1的缩放因子提高稳定性；每层后必须添加残差连接和层归一化；**forward函数开头必须确保输入为复数类型：if not torch.is_complex(x): x = torch.complex(x, torch.zeros_like(x))；残差连接时必须使用复数加法，不能分别操作实部和虚部，以确保类型一致**。",
+      "input_interface": {
+        "processed_freq": {
+          "type": "complex64",
+          "shape": [
+            "batch",
+            "n_vars",
+            "freq_bins",
+            "embed_size"
+          ]
+        }
+      },
+      "output_interface": {
+        "backbone_output": {
+          "type": "complex64",
+          "shape": [
+            "batch",
+            "n_vars",
+            "freq_bins",
+            "embed_size"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "fe_fretts_01"
+        ],
+        "provides": [
+          "enhanced_frequency_features"
+        ],
+        "compatible_with": [
+          "oh_fretts_01",
+          "oh_general_01"
+        ],
+        "incompatible_with": [
+          "bb_itr_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "oh_fretts_01",
+      "name": "Inverse Fourier Transform Head with Denormalization",
+      "category": "output_head",
+      "framework": "FreTS",
+      "description": "逆傅里叶变换输出头，将频域特征转换回时域预测。实现步骤：1. 输入骨干输出 [batch, n_vars, freq_bins, embed_size]（复数）和 dp_fretts_01 提供的 norm_stats [batch, n_vars, 2]；2. 分离实部和虚部；3. 分别使用独立的线性层 projection_real 和 projection_imag 将 embed_size 映射回1，得到 [batch, n_vars, freq_bins]；4. 构建复数频域表示 complex_freq = torch.complex(x_proj_real, x_proj_imag)；5. 应用逆FFT：x_time = torch.fft.irfft(complex_freq, n=seq_len, dim=2, norm='ortho')，得到 [batch, n_vars, seq_len]；6. 转置得到 [batch, seq_len, n_vars]；7. 反标准化：mean = norm_stats[..., 0].unsqueeze(1), std = norm_stats[..., 1].unsqueeze(1), x_denorm = x_time * std + mean；8. 截取最后pred_len个时间步作为预测输出 [batch, pred_len, n_vars]。重要实现约束：必须同时投影实部和虚部，不能只投影实部；逆FFT必须使用与dp_fretts_01相同的norm='ortho'和n=seq_len；反标准化必须使用dp_fretts_01保存的norm_stats。",
+      "input_interface": {
+        "backbone_output": {
+          "type": "complex64",
+          "shape": [
+            "batch",
+            "n_vars",
+            "freq_bins",
+            "embed_size"
+          ]
+        },
+        "norm_stats": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "2"
+          ]
+        }
+      },
+      "output_interface": {
+        "forecast": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "n_vars"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "bb_fretts_01"
+        ],
+        "provides": [
+          "forecast_output"
+        ],
+        "compatible_with": [
+          "lf_fretts_01",
+          "lf_general_01"
+        ],
+        "incompatible_with": [
+          "oh_tmixer_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "lf_fretts_01",
+      "name": "Frequency Domain Loss",
+      "category": "loss_function",
+      "framework": "FreTS",
+      "description": "频域损失函数，同时在时域和频域计算损失以更好地监督学习，包含数值稳定性处理。实现步骤：1. 输入预测 [batch, pred_len, n_vars] 和目标 [batch, pred_len, n_vars]；2. 检查NaN和Inf，如有则返回大值损失；3. 时域MSE损失：time_loss = F.mse_loss(predictions, targets)；4. 频域MSE损失：添加小值epsilon防止数值问题，pred_fft = torch.fft.rfft(predictions + 1e-8, dim=1, norm='ortho')，target_fft = torch.fft.rfft(targets + 1e-8, dim=1, norm='ortho')，freq_loss = F.mse_loss(pred_fft.real, target_fft.real) + F.mse_loss(pred_fft.imag, target_fft.imag)；5. 加权组合：total_loss = alpha * time_loss + beta * freq_loss，默认alpha=0.7，beta=0.3；6. 输出标量损失值。重要实现约束：必须同时计算时域和频域损失；FFT必须使用与dp_fretts_01相同的norm='ortho'；必须添加数值稳定性检查。",
+      "input_interface": {
+        "predictions": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "n_vars"
+          ]
+        },
+        "targets": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "n_vars"
+          ]
+        }
+      },
+      "output_interface": {
+        "loss": {
+          "type": "float32",
+          "shape": []
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "oh_fretts_01"
+        ],
+        "provides": [
+          "training_loss"
+        ],
+        "compatible_with": [
+          "ts_fretts_01",
+          "ts_general_01"
+        ],
+        "incompatible_with": [
+          "lf_itr_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "ts_fretts_01",
+      "name": "Frequency Domain Training Strategy",
+      "category": "training_strategy",
+      "framework": "FreTS",
+      "description": "频域训练策略，包含梯度裁剪和数值稳定性处理。实现步骤：1. 初始化优化器：使用Adam优化器；2. 训练步骤：a) 前向传播获取预测；b) 计算损失；c) 检查损失是否为NaN或Inf，如有则返回大值；d) 反向传播；e) 梯度裁剪：torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)；f) 优化器更新参数；3. 验证步骤：无梯度计算的前向传播和损失计算。重要实现约束：必须包含梯度裁剪防止梯度爆炸；必须检查损失值的有效性；支持标准的训练和验证流程。",
+      "compatibility_rules": {
+        "requires": [
+          "lf_fretts_01"
+        ],
+        "provides": [
+          "training_protocol"
+        ],
+        "compatible_with": [
+          "inf_fretts_01",
+          "inf_general_01"
+        ],
+        "incompatible_with": [
+          "ts_itr_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "inf_fretts_01",
+      "name": "Frequency Inference Engine",
+      "category": "inference",
+      "framework": "FreTS",
+      "description": "频域推理引擎，用于新数据的预测。实现步骤：1. 设置模型为eval模式；2. 无梯度计算下执行前向传播；3. 返回预测结果。重要实现约束：推理前必须设置model.eval()和torch.no_grad()；输入x和设备必须与训练时一致。",
+      "compatibility_rules": {
+        "requires": [
+          "ts_fretts_01"
+        ],
+        "provides": [
+          "inference_engine"
+        ],
+        "compatible_with": [],
+        "incompatible_with": [
+          "inf_itr_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "dp_koopa_01",
+      "name": "Fourier Filter Decomposition with RevIN Normalization",
+      "category": "data_preprocessing",
+      "framework": "Koopa",
+      "description": "基于傅里叶滤波的时变/时不变分量分解，包含所有标准化操作。实现步骤：1. 输入原始序列 [batch, seq_len, n_vars]；2. 应用可逆实例归一化（RevIN）：沿时间维度计算每个变量的均值mean = x.mean(dim=1, keepdim=True) 和标准差 std = x.std(dim=1, keepdim=True) + 1e-5，执行标准化 x_norm = (x - mean) / std；3. **可学习的仿射变换：创建 affine_weight 和 affine_bias，形状必须为 [1, 1, n_vars]（注意：必须是 [1,1,n_vars] 而不是 [1,n_vars,1]，这样才能与 [batch, seq_len, n_vars] 正确广播），执行 x_norm = x_norm * affine_weight + affine_bias**；4. 保存标准化统计量：将 mean 和 std 拼接为 norm_stats = torch.stack([mean.squeeze(1), std.squeeze(1)], dim=-1)，形状 [batch, n_vars, 2]；5. 对每个变量独立应用快速傅里叶变换：freq = torch.fft.rfft(x_norm, dim=1)，形状 [batch, freq_len, n_vars]，其中 freq_len = seq_len // 2 + 1；6. 计算振幅谱 amplitude = torch.abs(freq)，高频比例默认0.5，通过 torch.topk 选择振幅最大的 k 个频率作为高频分量，k = int(freq_len * high_freq_ratio)；7. 构建掩码：对每个样本每个变量，高频位置设为0，低频位置设为1，得到 mask [batch, freq_len, n_vars]；8. 时不变分量频域表示 invariant_freq = freq * mask；9. 逆傅里叶变换重构时不变分量：invariant = torch.fft.irfft(invariant_freq, n=seq_len, dim=1)，形状 [batch, seq_len, n_vars]；10. 时变分量 variant = x_norm - invariant；11. 输出：时不变分量 [batch, seq_len, n_vars]、时变分量 [batch, seq_len, n_vars] 以及标准化统计量。重要实现约束：affine_weight和affine_bias形状必须为 [1,1,n_vars]；必须保存每个样本的mean和std用于后续反标准化；高频比例可配置。",
+      "input_interface": {
+        "raw_series": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "n_vars"
+          ]
+        }
+      },
+      "output_interface": {
+        "invariant_component": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "n_vars"
+          ]
+        },
+        "variant_component": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "n_vars"
+          ]
+        },
+        "norm_stats": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "2"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [],
+        "provides": [
+          "decomposed_dynamics",
+          "norm_stats"
+        ],
+        "compatible_with": [
+          "in_koopa_01"
+        ],
+        "incompatible_with": []
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "in_koopa_01",
+      "name": "Koopman Embedding Interface",
+      "category": "input_interface",
+      "framework": "Koopa",
+      "description": "库普曼嵌入输入接口，将时变/时不变分量映射到高维测量空间。实现步骤：1. 输入时不变分量 [batch, seq_len, n_vars] 和时变分量 [batch, seq_len, n_vars]；2. 对两个分量分别应用相同的嵌入层结构：两层MLP，第一层 Linear(n_vars, hidden_dim) + GELU，第二层 Linear(hidden_dim, hidden_dim)，得到 invariant_embed [batch, seq_len, hidden_dim] 和 variant_embed [batch, seq_len, hidden_dim]；3. 输出：时不变测量值 [batch, seq_len, hidden_dim] 和时变测量值 [batch, seq_len, hidden_dim]。重要实现约束：hidden_dim默认64；两个分量使用相同的嵌入层结构但参数独立。",
+      "input_interface": {
+        "invariant_component": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "n_vars"
+          ]
+        },
+        "variant_component": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "n_vars"
+          ]
+        }
+      },
+      "output_interface": {
+        "invariant_embed": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "hidden_dim"
+          ]
+        },
+        "variant_embed": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "hidden_dim"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "dp_koopa_01"
+        ],
+        "provides": [
+          "koopman_embeddings"
+        ],
+        "compatible_with": [
+          "fe_koopa_01"
+        ],
+        "incompatible_with": [
+          "in_tmixer_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "fe_koopa_01",
+      "name": "Koopman Operator Processor",
+      "category": "feature_processor",
+      "framework": "Koopa",
+      "description": "库普曼算子处理层，包含时不变算子和时变算子。实现步骤：1. 输入时不变嵌入 [batch, seq_len, hidden_dim] 和时变嵌入 [batch, seq_len, hidden_dim]；2. 时不变算子处理：创建可学习参数 K_inv = nn.Parameter(torch.eye(hidden_dim) * 0.01)，形状 [hidden_dim, hidden_dim]；将 invariant_embed 重塑为 [batch * seq_len, hidden_dim]，应用 inv_processed_flat = inv_flat @ K_inv.T，再重塑回 [batch, seq_len, hidden_dim]；3. **时变算子处理（eDMD）：设置分段数 n_segments=4，segment_len = seq_len // n_segments。对每个分段 seg_idx 从 0 到 n_segments-1，计算 start = seg_idx * segment_len，end = start + segment_len。提取 segment = variant_embed[:, start:end, :] 形状 [batch, segment_len, hidden_dim]。取 X = segment[:, :-1, :] 和 Y = segment[:, 1:, :]，重塑为 [batch * (segment_len-1), hidden_dim]。使用 torch.linalg.lstsq 计算局部算子：K_seg = torch.linalg.lstsq(X_flat, Y_flat).solution.T，形状 [hidden_dim, hidden_dim]。收集所有分段的算子得到 K_var [batch, n_segments, hidden_dim, hidden_dim]**；4. **应用时变算子：创建 var_processed = variant_embed.clone()。对每个分段，提取 segment，重塑为 [batch * segment_len, hidden_dim]，应用 seg_transformed_flat = seg_flat @ K_seg.T，重塑回 [batch, segment_len, hidden_dim]，赋值给 var_processed[:, start:end, :] = seg_transformed**；5. 算子正则化：可选计算正则化损失 reg_loss = torch.norm(K_inv - torch.eye(hidden_dim))；6. 输出处理后的嵌入 processed_embed = inv_processed + var_processed。重要实现约束：必须确保 reshape 时维度计算正确，segment_len 必须整除 seq_len；lstsq 计算时需处理可能的奇异矩阵。",
+      "input_interface": {
+        "invariant_embed": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "hidden_dim"
+          ]
+        },
+        "variant_embed": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "hidden_dim"
+          ]
+        }
+      },
+      "output_interface": {
+        "processed_embed": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "hidden_dim"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "in_koopa_01"
+        ],
+        "provides": [
+          "operator_processed"
+        ],
+        "compatible_with": [
+          "bb_koopa_01"
+        ],
+        "incompatible_with": [
+          "fe_tmixer_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "bb_koopa_01",
+      "name": "Stacked Koopman Block Backbone",
+      "category": "backbone_core",
+      "framework": "Koopa",
+      "description": "堆叠的多层Koopman骨干网络，采用深度残差结构。实现步骤：1. 输入处理后的嵌入 [batch, seq_len, hidden_dim]，时不变算子 K_inv [hidden_dim, hidden_dim]，时变算子 K_var [batch, n_segments, hidden_dim, hidden_dim]；2. 初始化总预测 total_forecast = torch.zeros(batch, pred_len, hidden_dim)；3. 堆叠 L 个 Koopman Block（L默认2），对每个 block：a) 时不变预测：Z_inv_back = current_input，Z_inv_fore = Z_inv_back @ K_inv.T，取最后 pred_len 个时间步 Z_inv_fore_last = Z_inv_fore[:, -pred_len:, :]；b) 时变预测：segment_len = seq_len // n_segments，创建 Z_var_fore_segments = []；对每个分段 seg_idx，取对应位置的输入 Z_var_back_seg = current_input[:, start:end, :]，应用局部算子 Z_var_fore_seg = Z_var_back_seg @ K_var[:, seg_idx, :, :].transpose(1,2)，取最后 pred_len // n_segments 个时间步，收集；c) 拼接时变预测：Z_var_fore = torch.cat(Z_var_fore_segments, dim=1)，若长度不足 pred_len 则填充0；d) 预测聚合：block_forecast = Z_inv_fore_last + Z_var_fore，累加到 total_forecast；e) **残差连接：为下一Block准备输入，将 block_forecast 通过线性层投影回序列长度，residual_proj = nn.Linear(pred_len, seq_len)，block_forecast_proj = residual_proj(block_forecast.transpose(1,2)).transpose(1,2)，形状 [batch, seq_len, hidden_dim]；更新 current_input = current_input + block_forecast_proj**；4. 输出累加预测 [batch, pred_len, hidden_dim]。重要实现约束：残差连接时必须确保维度一致；时变预测的分段取最后 pred_len//n_segments 个时间步，需要处理整除情况。",
+      "input_interface": {
+        "processed_embed": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "hidden_dim"
+          ]
+        }
+      },
+      "output_interface": {
+        "aggregated_forecast": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "hidden_dim"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "fe_koopa_01"
+        ],
+        "provides": [
+          "hierarchical_forecast"
+        ],
+        "compatible_with": [
+          "oh_koopa_01",
+          "oh_general_01"
+        ],
+        "incompatible_with": [
+          "bb_itr_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "oh_koopa_01",
+      "name": "Decoder Projection Head with Denormalization",
+      "category": "output_head",
+      "framework": "Koopa",
+      "description": "解码器输出头，将测量空间映射回原始观测空间。实现步骤：1. 输入聚合预测 [batch, pred_len, hidden_dim] 和 dp_koopa_01 提供的 norm_stats [batch, n_vars, 2]；2. 应用解码器：两层MLP，第一层 Linear(hidden_dim, hidden_dim) + GELU，第二层 Linear(hidden_dim, n_vars)，得到 decoded [batch, pred_len, n_vars]；3. **反标准化：提取 mean = norm_stats[..., 0].unsqueeze(1) 形状 [batch, 1, n_vars]，std = norm_stats[..., 1].unsqueeze(1) 形状 [batch, 1, n_vars]。注意：这里不需要反向仿射变换，因为 dp_koopa_01 中的 affine_weight 和 affine_bias 已经包含在 x_norm 中，解码器输出直接 denorm = decoded * std + mean**；4. 输出最终预测 [batch, pred_len, n_vars]。",
+      "input_interface": {
+        "aggregated_forecast": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "hidden_dim"
+          ]
+        },
+        "norm_stats": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "2"
+          ]
+        }
+      },
+      "output_interface": {
+        "forecast": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "n_vars"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "bb_koopa_01"
+        ],
+        "provides": [
+          "forecast_output"
+        ],
+        "compatible_with": [
+          "lf_koopa_01",
+          "lf_general_01"
+        ],
+        "incompatible_with": [
+          "oh_tmixer_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "lf_koopa_01",
+      "name": "Koopman Multi-Objective Loss",
+      "category": "loss_function",
+      "framework": "Koopa",
+      "description": "库普曼多目标损失函数，包含预测损失、重建损失和算子正则化。实现步骤：1. 输入预测 [batch, pred_len, n_vars] 和目标 [batch, pred_len]（只包含OT变量）；2. **重要：预测可能是 [batch, pred_len, n_vars] 包含所有变量，目标只包含OT列。需要确保维度匹配：取 predictions[..., -1] 得到 [batch, pred_len]**；3. 计算预测损失 pred_loss = F.mse_loss(predictions_ot, targets)；4. 重建损失：若提供了 residual [batch, seq_len, hidden_dim]，计算 recon_loss = F.mse_loss(residual, torch.zeros_like(residual))；5. 算子正则化：若提供了 K_inv 和 K_var，计算 K_inv 的特征值距单位圆的距离，reg_loss = sum(torch.abs(torch.linalg.eigvals(K_inv) - 1.0).mean()) + sum(torch.abs(torch.linalg.eigvals(K_var) - 1.0).mean())；6. 总损失 total_loss = pred_loss + alpha * recon_loss + beta * reg_loss，默认 alpha=0.1，beta=0.01；7. 输出标量损失值。",
+      "input_interface": {
+        "predictions": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "n_vars"
+          ]
+        },
+        "targets": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len"
+          ]
+        }
+      },
+      "output_interface": {
+        "loss": {
+          "type": "float32",
+          "shape": []
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "oh_koopa_01"
+        ],
+        "provides": [
+          "training_loss"
+        ],
+        "compatible_with": [
+          "ts_koopa_01",
+          "ts_general_01"
+        ],
+        "incompatible_with": [
+          "lf_itr_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "ts_koopa_01",
+      "name": "Hierarchical Dynamics Training Strategy",
+      "category": "training_strategy",
+      "framework": "Koopa",
+      "description": "层次化动态训练策略。实现步骤：1. 端到端训练所有Koopman Block；2. 支持学习率调度和早停机制；3. 支持梯度裁剪防止梯度爆炸；4. 在训练循环中返回算子用于损失计算。重要实现约束：训练时需从模型获取 K_inv 和 K_var 用于正则化损失。",
+      "compatibility_rules": {
+        "requires": [
+          "lf_koopa_01"
+        ],
+        "provides": [
+          "training_protocol"
+        ],
+        "compatible_with": [
+          "inf_koopa_01",
+          "inf_general_01"
+        ],
+        "incompatible_with": [
+          "ts_itr_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "inf_koopa_01",
+      "name": "Adaptive Rolling Inference Engine",
+      "category": "inference",
+      "framework": "Koopa",
+      "description": "自适应滚动推理引擎。实现步骤：1. 输入预处理：应用dp_koopa_01的标准化和傅里叶分解；2. 前向传播通过各层；3. 生成最终预测；4. 支持批处理推理。",
+      "compatibility_rules": {
+        "requires": [
+          "ts_koopa_01"
+        ],
+        "provides": [
+          "inference_engine"
+        ],
+        "compatible_with": [],
+        "incompatible_with": [
+          "inf_itr_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "dp_timefilter_01",
+      "name": "Spatial-Temporal Graph Construction with Normalization",
+      "category": "data_preprocessing",
+      "framework": "TimeFilter",
+      "description": "构建时空图并包含所有标准化操作。实现步骤：1. 输入原始序列 [batch, seq_len, n_vars]；2. 应用可逆实例归一化（RevIN）：沿时间维度计算每个变量的均值 mean = x.mean(dim=1, keepdim=True) 和标准差 std = x.std(dim=1, keepdim=True) + 1e-5，执行标准化 x_norm = (x - mean) / std；3. **可学习的仿射变换：创建 affine_weight 和 affine_bias，形状必须为 [1, 1, n_vars]，执行 x_norm = x_norm * affine_weight + affine_bias**；4. 保存标准化统计量：将 mean 和 std 拼接为 norm_stats = torch.stack([mean.squeeze(1), std.squeeze(1)], dim=-1)，形状 [batch, n_vars, 2]；5. 非重叠补丁分割：将序列分割为N个非重叠补丁，每个补丁长度为 patch_len = seq_len // N，使用 x_norm.reshape(batch, N, patch_len, n_vars) 实现；6. 节点构建：将每个补丁视为图的一个节点，重塑为 [batch, n_nodes, patch_len]，其中 n_nodes = n_vars * N；7. 时空邻接矩阵构建：**重要：邻接矩阵必须在与输入相同的设备上创建，通过 device = self.affine_weight.device 获取当前设备**。创建三种类型的边：a) 时间边：同一变量相邻补丁间相连，权重设为1；b) 空间边：同一时间步不同变量间相连，权重设为1；8. 节点特征投影：通过线性层 nn.Linear(patch_len, feat_dim) 将节点特征映射到嵌入空间；9. 输出：节点特征 [batch, n_nodes, feat_dim]，邻接矩阵 [batch, n_nodes, n_nodes]，以及标准化统计量。重要实现约束：RevIN标准化时直接使用 (x - mean) / std；affine_weight和affine_bias形状必须为 [1,1,n_vars]；邻接矩阵创建时必须指定 device=device 确保与模型参数在同一设备。",
+      "input_interface": {
+        "raw_series": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "n_vars"
+          ]
+        }
+      },
+      "output_interface": {
+        "node_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_nodes",
+            "feat_dim"
+          ]
+        },
+        "adjacency_matrix": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_nodes",
+            "n_nodes"
+          ]
+        },
+        "norm_stats": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "2"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [],
+        "provides": [
+          "graph_representation",
+          "norm_stats"
+        ],
+        "compatible_with": [
+          "in_timefilter_01"
+        ],
+        "incompatible_with": [
+          "dp_fretts_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "in_timefilter_01",
+      "name": "Graph Embedding Interface",
+      "category": "input_interface",
+      "framework": "TimeFilter",
+      "description": "图嵌入输入接口，对节点特征进行初始映射。实现步骤：1. 输入节点特征 [batch, n_nodes, feat_dim] 和邻接矩阵 [batch, n_nodes, n_nodes]；2. **设备对齐：确保邻接矩阵与节点特征在同一设备，adj = adj.to(node_features.device)**；3. 图归一化：对邻接矩阵应用对称归一化 D^{-1/2}AD^{-1/2}，计算 degree = adj.sum(dim=-1)，degree_inv_sqrt = torch.diag_embed(1.0 / torch.sqrt(degree + 1e-5))，norm_adj = torch.matmul(torch.matmul(degree_inv_sqrt, adj), degree_inv_sqrt)；4. 节点特征增强：通过线性层 Linear(feat_dim, hidden_dim) 将节点特征投影到隐藏空间，得到 [batch, n_nodes, hidden_dim]；5. 输出嵌入后的图特征。",
+      "input_interface": {
+        "node_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_nodes",
+            "feat_dim"
+          ]
+        },
+        "adjacency_matrix": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_nodes",
+            "n_nodes"
+          ]
+        }
+      },
+      "output_interface": {
+        "graph_embeddings": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_nodes",
+            "hidden_dim"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "dp_timefilter_01"
+        ],
+        "provides": [
+          "graph_based_features"
+        ],
+        "compatible_with": [
+          "fe_timefilter_01"
+        ],
+        "incompatible_with": [
+          "in_itr_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "fe_timefilter_01",
+      "name": "Patch-Specific Filtration Module",
+      "category": "feature_processor",
+      "framework": "TimeFilter",
+      "description": "补丁特定过滤模块，使用MoE风格动态路由过滤冗余依赖。实现步骤：1. 输入图嵌入 [batch, n_nodes, hidden_dim] 和邻接矩阵 [batch, n_nodes, n_nodes]；2. **动态路由器：使用两层MLP（Linear-GELU-Linear）计算每个节点的过滤权重，输出形状 [batch, n_nodes]**；3. **构建权重矩阵：通过外积操作 weight_matrix = node_weights.unsqueeze(2) * node_weights.unsqueeze(1) 得到 [batch, n_nodes, n_nodes]**；4. 应用软过滤：filtered_adj = adj * weight_matrix；5. 硬过滤：保留前k个最重要的边（k = n_nodes // 2），使用 torch.topk 获取阈值并创建掩码，mask = (filtered_adj >= threshold).float()，filtered_adj = filtered_adj * mask；6. 输出过滤后的邻接矩阵 [batch, n_nodes, n_nodes] 和节点特征（保持不变）。重要实现约束：路由器输出必须经过sigmoid激活；外积操作正确构建权重矩阵；硬过滤时阈值基于每个节点的topk值。",
+      "input_interface": {
+        "graph_embeddings": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_nodes",
+            "hidden_dim"
+          ]
+        },
+        "adjacency_matrix": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_nodes",
+            "n_nodes"
+          ]
+        }
+      },
+      "output_interface": {
+        "filtered_adjacency": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_nodes",
+            "n_nodes"
+          ]
+        },
+        "filtered_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_nodes",
+            "hidden_dim"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "in_timefilter_01"
+        ],
+        "provides": [
+          "filtered_graph"
+        ],
+        "compatible_with": [
+          "bb_timefilter_01"
+        ],
+        "incompatible_with": [
+          "fe_tmixer_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "bb_timefilter_01",
+      "name": "Adaptive Graph Learning Backbone",
+      "category": "backbone_core",
+      "framework": "TimeFilter",
+      "description": "自适应图学习骨干网络，通过图卷积聚合信息。实现步骤：1. 输入过滤后的节点特征 [batch, n_nodes, hidden_dim] 和邻接矩阵 [batch, n_nodes, n_nodes]；2. 堆叠L层图卷积层（GCN），每层计算：h_gcn = torch.matmul(adj, h)，应用线性层 Linear(hidden_dim, hidden_dim) 和非线性激活 GELU；3. 每层后添加残差连接：h = h + h_gcn；4. 每层后应用层归一化 LayerNorm；5. 最后使用注意力机制学习节点重要性：node_weights = torch.sigmoid(linear(h))，h_weighted = h * node_weights；6. 输出更新后的节点特征 [batch, n_nodes, hidden_dim]。",
+      "input_interface": {
+        "filtered_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_nodes",
+            "hidden_dim"
+          ]
+        },
+        "filtered_adjacency": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_nodes",
+            "n_nodes"
+          ]
+        }
+      },
+      "output_interface": {
+        "graph_output": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_nodes",
+            "hidden_dim"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "fe_timefilter_01"
+        ],
+        "provides": [
+          "processed_graph_features"
+        ],
+        "compatible_with": [
+          "oh_timefilter_01",
+          "oh_general_01"
+        ],
+        "incompatible_with": [
+          "bb_itr_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "oh_timefilter_01",
+      "name": "Graph Decoder Head with Denormalization",
+      "category": "output_head",
+      "framework": "TimeFilter",
+      "description": "图解码输出头，将图节点特征映射回序列预测。实现步骤：1. 输入图输出 [batch, n_nodes, hidden_dim] 和 dp_timefilter_01 提供的 norm_stats [batch, n_vars, 2]；2. 节点到序列重构：将节点特征重塑为 [batch, n_vars, N, hidden_dim]，其中 N = n_nodes / n_vars；3. 沿节点维度应用解码器 MLP（Linear-GELU-Linear），将 hidden_dim 映射回 patch_len，得到 [batch, n_vars, N, patch_len]；4. 重塑为 [batch, seq_len, n_vars]：通过 permute 和 reshape 操作；5. 反标准化：应用逆仿射变换和逆RevIN，使用 norm_stats 恢复原始尺度；6. 截取预测长度：取最后 pred_len 个时间步作为预测输出 [batch, pred_len, n_vars]；7. 输出最终预测。",
+      "input_interface": {
+        "graph_output": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_nodes",
+            "hidden_dim"
+          ]
+        },
+        "norm_stats": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "2"
+          ]
+        }
+      },
+      "output_interface": {
+        "forecast": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "n_vars"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "bb_timefilter_01"
+        ],
+        "provides": [
+          "forecast_output"
+        ],
+        "compatible_with": [
+          "lf_timefilter_01",
+          "lf_general_01"
+        ],
+        "incompatible_with": [
+          "oh_tmixer_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "lf_timefilter_01",
+      "name": "Graph-Based Loss Function",
+      "category": "loss_function",
+      "framework": "TimeFilter",
+      "description": "基于图结构的损失函数。实现步骤：1. 输入预测 [batch, pred_len, n_vars] 和目标 [batch, pred_len]（只包含OT变量）；2. **维度对齐：取 predictions[..., -1] 得到 [batch, pred_len]**；3. 计算标准MSE预测损失；4. 可选：添加图结构正则化损失，如邻接矩阵的L1范数作为稀疏性约束；5. 输出标量损失值。",
+      "input_interface": {
+        "predictions": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "n_vars"
+          ]
+        },
+        "targets": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len"
+          ]
+        }
+      },
+      "output_interface": {
+        "loss": {
+          "type": "float32",
+          "shape": []
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "oh_timefilter_01"
+        ],
+        "provides": [
+          "training_loss"
+        ],
+        "compatible_with": [
+          "ts_timefilter_01",
+          "ts_general_01"
+        ],
+        "incompatible_with": [
+          "lf_itr_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "ts_timefilter_01",
+      "name": "Graph Training Strategy",
+      "category": "training_strategy",
+      "framework": "TimeFilter",
+      "description": "图神经网络训练策略。实现步骤：1. 端到端训练所有组件；2. 支持学习率预热和余弦退火调度；3. 梯度裁剪防止梯度爆炸（max_norm=1.0）；4. 早停机制基于验证损失；5. 支持混合精度训练加速；6. 可选的图结构学习辅助任务。",
+      "compatibility_rules": {
+        "requires": [
+          "lf_timefilter_01"
+        ],
+        "provides": [
+          "training_protocol"
+        ],
+        "compatible_with": [
+          "inf_timefilter_01",
+          "inf_general_01"
+        ],
+        "incompatible_with": [
+          "ts_itr_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "inf_timefilter_01",
+      "name": "Graph Inference Engine",
+      "category": "inference",
+      "framework": "TimeFilter",
+      "description": "图神经网络推理引擎。实现步骤：1. 输入预处理：应用dp_timefilter_01的标准化和图构建；2. 前向传播通过各层；3. 通过oh_timefilter_01生成预测并进行反标准化；4. 支持批处理推理；5. 可选的节点重要性分析。",
+      "compatibility_rules": {
+        "requires": [
+          "ts_timefilter_01"
+        ],
+        "provides": [
+          "inference_engine"
+        ],
+        "compatible_with": [],
+        "incompatible_with": [
+          "inf_itr_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "dp_scinet_01",
+      "name": "Even-Odd Downsampling with RevIN Normalization",
+      "category": "data_preprocessing",
+      "framework": "SCINet",
+      "description": "奇偶下采样预处理，包含RevIN标准化操作。实现步骤：1. 输入原始序列 [batch, seq_len, n_vars]；2. 应用RevIN可逆实例归一化：计算每个样本每个变量的均值mean = x.mean(dim=1, keepdim=True) 和标准差 std = x.std(dim=1, keepdim=True) + 1e-5，执行标准化 x_norm = (x - mean) / std；3. 可学习的仿射变换：创建 affine_weight 和 affine_bias，形状必须为 [1, 1, n_vars]，执行 x_norm = x_norm * affine_weight + affine_bias；4. 保存标准化统计量：将 mean 和 std 拼接为 norm_stats = torch.stack([mean.squeeze(1), std.squeeze(1)], dim=-1)，形状 [batch, n_vars, 2]；5. 奇偶分离：如果 seq_len 为奇数，丢弃最后一个元素保持偶数长度，even = x_norm[:, 0::2, :]，odd = x_norm[:, 1::2, :]，得到 [batch, seq_len//2, n_vars]；6. 输出：偶数子序列 [batch, seq_len//2, n_vars]、奇数子序列 [batch, seq_len//2, n_vars]、标准化统计量 [batch, n_vars, 2]。重要实现约束：affine_weight和affine_bias形状必须为 [1,1,n_vars] 确保广播正确；必须保存每个样本的mean和std用于后续反标准化；std添加1e-5防止除零。",
+      "input_interface": {
+        "raw_series": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "n_vars"
+          ]
+        }
+      },
+      "output_interface": {
+        "even_subseq": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len//2",
+            "n_vars"
+          ]
+        },
+        "odd_subseq": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len//2",
+            "n_vars"
+          ]
+        },
+        "norm_stats": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "2"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [],
+        "provides": [
+          "downsampled_pairs",
+          "norm_stats"
+        ],
+        "compatible_with": [
+          "in_scinet_01",
+          "in_tsn_01"
+        ],
+        "incompatible_with": [
+          "dp_itr_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "in_scinet_01",
+      "name": "SCI-Block Input Interface",
+      "category": "input_interface",
+      "framework": "SCINet",
+      "description": "SCI-Block输入接口，对奇偶子序列进行初始卷积处理。实现步骤：1. 输入奇偶子序列 [batch, seq_len//2, n_vars]；2. 转置为 [batch, n_vars, seq_len//2] 适配Conv1d；3. 对两个子序列分别应用独立的1D卷积模块：self.conv_even = nn.Conv1d(n_vars, hidden_dim, kernel_size=3, padding=1)，self.conv_odd = nn.Conv1d(n_vars, hidden_dim, kernel_size=3, padding=1)；4. 卷积后得到 [batch, hidden_dim, seq_len//2]；5. 转置回 [batch, seq_len//2, hidden_dim]；6. 输出处理后的奇偶特征，形状 [batch, seq_len//2, hidden_dim]。重要实现约束：kernel_size=3，padding=1保持长度不变；必须分别处理奇偶子序列，不能共享卷积参数。",
+      "input_interface": {
+        "even_subseq": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len//2",
+            "n_vars"
+          ]
+        },
+        "odd_subseq": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len//2",
+            "n_vars"
+          ]
+        }
+      },
+      "output_interface": {
+        "even_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len//2",
+            "hidden_dim"
+          ]
+        },
+        "odd_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len//2",
+            "hidden_dim"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "dp_scinet_01"
+        ],
+        "provides": [
+          "processed_pairs"
+        ],
+        "compatible_with": [
+          "fe_scinet_01",
+          "fe_tsn_01"
+        ],
+        "incompatible_with": [
+          "in_itr_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "fe_scinet_01",
+      "name": "Interactive Learning Module",
+      "category": "feature_processor",
+      "framework": "SCINet",
+      "description": "交互学习模块，实现奇偶特征间的信息交换。实现步骤：1. 输入奇偶特征 [batch, seq_len//2, hidden_dim]；2. 创建四个可学习变换模块：self.phi = nn.Linear(hidden_dim, hidden_dim)，self.psi = nn.Linear(hidden_dim, hidden_dim)，self.rho = nn.Linear(hidden_dim, hidden_dim)，self.eta = nn.Linear(hidden_dim, hidden_dim)；3. 生成缩放系数：phi_even = self.phi(even)，psi_odd = self.psi(odd)；4. 应用指数变换后逐元素相乘：odd_scaled = odd * torch.exp(torch.clamp(phi_even, -5, 5))，even_scaled = even * torch.exp(torch.clamp(psi_odd, -5, 5))；5. 应用第二组变换：rho_even_scaled = self.rho(even_scaled)，eta_odd_scaled = self.eta(odd_scaled)；6. 进行加减融合：odd_updated = odd_scaled + rho_even_scaled，even_updated = even_scaled - eta_odd_scaled；7. 输出更新后的奇偶特征，形状保持不变 [batch, seq_len//2, hidden_dim]。重要实现约束：必须使用指数变换确保缩放系数为正；加减融合公式必须严格按照 odd_updated = odd_scaled + ρ(even_scaled) 和 even_updated = even_scaled - η(odd_scaled) 实现；为防止数值爆炸，对指数输入进行 clamp(-5,5) 处理。",
+      "input_interface": {
+        "even_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len//2",
+            "hidden_dim"
+          ]
+        },
+        "odd_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len//2",
+            "hidden_dim"
+          ]
+        }
+      },
+      "output_interface": {
+        "even_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len//2",
+            "hidden_dim"
+          ]
+        },
+        "odd_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len//2",
+            "hidden_dim"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "in_scinet_01"
+        ],
+        "provides": [
+          "interacted_features"
+        ],
+        "compatible_with": [
+          "bb_scinet_01",
+          "bb_tsn_01"
+        ],
+        "incompatible_with": [
+          "fe_itr_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "bb_scinet_01",
+      "name": "Binary Tree Hierarchical Backbone",
+      "category": "backbone_core",
+      "framework": "SCINet",
+      "description": "二叉树分层骨干网络。实现步骤：1. 输入 [batch, L, D]；2. 创建交互模块列表 interactive = [fe_scinet_01(D*2^l) for l in range(levels)]；3. 创建融合模块列表 fusion = []，每个融合模块包含两个线性层：gate = nn.Linear(D*2^(l+1), D*2^l) 和 transform = nn.Linear(D*2^(l+1), D*2^l)；4. 下行：逐层应用 interactive，对非最后一层进行奇偶分离和拼接得到下一层输入 [batch, L/2, D*2]；5. 重建：从 levels-2 到 0，将当前层特征分割为四部分，通过 fusion[l] 融合后交错拼接，与保存的上层特征残差连接；6. 最终交错输出 [batch, L*2, D]。重要约束：fusion 模块数量为 levels-1；每层维度严格遵循 D*2^l；重建时需确保长度匹配。",
+      "input_interface": {
+        "even_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len//2",
+            "hidden_dim"
+          ]
+        },
+        "odd_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len//2",
+            "hidden_dim"
+          ]
+        }
+      },
+      "output_interface": {
+        "tree_output": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "hidden_dim"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "fe_scinet_01"
+        ],
+        "provides": [
+          "hierarchical_features"
+        ],
+        "compatible_with": [
+          "oh_scinet_01",
+          "oh_general_01"
+        ],
+        "incompatible_with": [
+          "bb_itr_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "oh_scinet_01",
+      "name": "Decoder Projection Head with Denormalization",
+      "category": "output_head",
+      "framework": "SCINet",
+      "description": "解码器输出头，将特征投影到预测序列。实现步骤：1. 输入树输出 [batch, seq_len, hidden_dim] 和 dp_scinet_01 提供的 norm_stats [batch, n_vars, 2]；2. 通过解码器线性层 self.decoder = nn.Linear(hidden_dim, n_vars) 映射回变量空间，得到 [batch, seq_len, n_vars]；3. 提取预测长度：若 pred_len ≤ seq_len，取最后 pred_len 个时间步；若 pred_len > seq_len，通过线性层 self.extension = nn.Linear(seq_len, pred_len) 扩展；4. 反标准化：mean = norm_stats[..., 0].unsqueeze(1)，std = norm_stats[..., 1].unsqueeze(1)，执行 denorm = (predictions - affine_bias) / affine_weight * std + mean；5. 输出最终预测 [batch, pred_len, n_vars]。重要实现约束：反标准化必须使用 dp_scinet_01 的 affine_weight 和 affine_bias；必须使用保存的 norm_stats 进行反标准化。",
+      "input_interface": {
+        "tree_output": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "hidden_dim"
+          ]
+        },
+        "norm_stats": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "2"
+          ]
+        }
+      },
+      "output_interface": {
+        "forecast": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "n_vars"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "bb_scinet_01"
+        ],
+        "provides": [
+          "forecast_output"
+        ],
+        "compatible_with": [
+          "lf_scinet_01",
+          "lf_general_01"
+        ],
+        "incompatible_with": [
+          "oh_itr_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "lf_scinet_01",
+      "name": "Hierarchical Prediction Loss",
+      "category": "loss_function",
+      "framework": "SCINet",
+      "description": "层次化预测损失函数，支持中间监督。实现步骤：1. 输入最终预测 [batch, pred_len, n_vars] 和目标 [batch, pred_len, n_vars]；2. 计算标准MSE损失：loss_main = F.mse_loss(predictions, targets)；3. 如果启用中间监督且提供了 intermediate_outputs 列表，对每个中间输出计算损失：loss_intermediate = sum(F.mse_loss(intermediate, targets) for intermediate in intermediate_outputs) * 0.1；4. 总损失 total_loss = loss_main + loss_intermediate；5. 输出标量损失值。重要实现约束：中间监督权重默认0.1；必须检查输入维度是否匹配。",
+      "input_interface": {
+        "predictions": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "n_vars"
+          ]
+        },
+        "targets": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "n_vars"
+          ]
+        },
+        "intermediate_outputs": {
+          "type": "list",
+          "optional": true
+        }
+      },
+      "output_interface": {
+        "loss": {
+          "type": "float32",
+          "shape": []
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "oh_scinet_01"
+        ],
+        "provides": [
+          "training_loss"
+        ],
+        "compatible_with": [
+          "ts_scinet_01",
+          "ts_general_01"
+        ],
+        "incompatible_with": [
+          "lf_itr_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "ts_scinet_01",
+      "name": "Hierarchical Training Strategy",
+      "category": "training_strategy",
+      "framework": "SCINet",
+      "description": "层次化训练策略，包含梯度裁剪和早停机制。实现步骤：1. 初始化优化器：使用Adam优化器，学习率默认0.001；2. 训练步骤：a) 前向传播获取预测；b) 计算损失；c) 反向传播；d) 梯度裁剪：torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)；e) 优化器更新参数；3. 验证步骤：无梯度计算的前向传播和损失计算；4. 早停机制：基于验证损失，patience默认5个epoch；5. 支持中间监督模式。重要实现约束：必须包含梯度裁剪防止梯度爆炸；必须实现早停机制避免过拟合。",
+      "compatibility_rules": {
+        "requires": [
+          "lf_scinet_01"
+        ],
+        "provides": [
+          "training_protocol"
+        ],
+        "compatible_with": [
+          "inf_scinet_01",
+          "inf_general_01"
+        ],
+        "incompatible_with": [
+          "ts_itr_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "inf_scinet_01",
+      "name": "Hierarchical Inference Engine",
+      "category": "inference",
+      "framework": "SCINet",
+      "description": "层次化推理引擎，用于新数据的预测。实现步骤：1. 输入新序列 [batch, seq_len, n_vars]；2. 应用 dp_scinet_01 的RevIN标准化和奇偶下采样；3. 通过 in_scinet_01、fe_scinet_01 和 bb_scinet_01 进行前向传播；4. 通过 oh_scinet_01 生成预测并进行反标准化；5. 输出最终预测 [batch, pred_len, n_vars]。重要实现约束：推理前必须设置 model.eval() 和 torch.no_grad()；必须使用训练时保存的 norm_stats 进行反标准化。",
+      "compatibility_rules": {
+        "requires": [
+          "ts_scinet_01"
+        ],
+        "provides": [
+          "inference_engine"
+        ],
+        "compatible_with": [],
+        "incompatible_with": [
+          "inf_itr_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "dp_nhits_01",
+      "name": "Multi-Rate Pooling with RevIN Normalization",
+      "category": "data_preprocessing",
+      "framework": "NHITS",
+      "description": "多速率池化和信号分解预处理，包含所有标准化操作。实现步骤：1. 输入原始序列 [batch, seq_len, n_vars]；2. 应用可逆实例归一化（RevIN）：使用 torch.mean 和 torch.std 计算每个变量的均值和标准差，mean = x.mean(dim=1, keepdim=True).detach()，std = x.std(dim=1, keepdim=True).detach() + 1e-5，保存统计量 [batch, n_vars, 2] 用于后续反标准化；3. 定义多个池化核大小（kernel sizes）：如 n_pool_kernel_size = [2, 2, 1] 表示不同堆栈的池化因子（注意：最后一个通常为1，表示原始分辨率）；4. 对每个池化核大小应用池化层：使用 torch.nn.MaxPool1d 或 torch.nn.AvgPool1d（可配置 pooling_mode），kernel_size=k, stride=k, ceil_mode=True，得到下采样后的序列 [batch, ceil(seq_len/k), n_vars]；5. 为每个池化率生成对应的多尺度表示列表，每个元素形状为 [batch, scale_len_m, n_vars]；6. 输出多尺度序列列表、池化核大小列表和标准化统计量。注意：所有标准化操作在此组件完成，反标准化公式为 x_denorm = x_norm * std + mean。",
+      "input_interface": {
+        "raw_series": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "n_vars"
+          ]
+        }
+      },
+      "output_interface": {
+        "multi_scale_series": {
+          "type": "list",
+          "items": {
+            "type": "float32",
+            "shape": [
+              "batch",
+              "scale_len_m",
+              "n_vars"
+            ]
+          }
+        },
+        "pool_kernels": {
+          "type": "list",
+          "items": {
+            "type": "int"
+          }
+        },
+        "norm_stats": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "2"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [],
+        "provides": [
+          "hierarchical_scales",
+          "norm_stats"
+        ],
+        "compatible_with": [
+          "in_nhits_01",
+          "in_tmixer_01"
+        ],
+        "incompatible_with": []
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "in_nhits_01",
+      "name": "Stack Input Interface",
+      "category": "input_interface",
+      "framework": "NHITS",
+      "description": "堆栈输入接口，为每个堆栈分配独立的处理路径。实现步骤：1. 输入多尺度序列列表 [n_scales, batch, scale_len_m, n_vars] 和池化核大小列表 [n_scales]；2. 对每个尺度序列应用独立的线性嵌入层：使用 nn.Linear(scale_len_m * n_vars, hidden_dim) 将每个尺度的序列展平后投影到隐藏维度，得到 [batch, hidden_dim]；3. 将所有尺度的输出堆叠为 [batch, n_scales, hidden_dim]；4. 输出堆栈特征和池化核大小列表。注意：hidden_dim 是每个堆栈的隐藏维度，所有堆栈共享相同的 hidden_dim 值。",
+      "input_interface": {
+        "multi_scale_series": {
+          "type": "list",
+          "items": {
+            "type": "float32",
+            "shape": [
+              "batch",
+              "scale_len_m",
+              "n_vars"
+            ]
+          }
+        }
+      },
+      "output_interface": {
+        "stack_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_stacks",
+            "hidden_dim"
+          ]
+        },
+        "pool_kernels": {
+          "type": "list",
+          "items": {
+            "type": "int"
+          }
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "dp_nhits_01"
+        ],
+        "provides": [
+          "stack_based_features"
+        ],
+        "compatible_with": [
+          "fe_nhits_01",
+          "fe_tmixer_01"
+        ],
+        "incompatible_with": [
+          "in_itr_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "fe_nhits_01",
+      "name": "NHITS Block Processor",
+      "category": "feature_processor",
+      "framework": "NHITS",
+      "description": "NHITS 堆栈特征适配器（LayerNorm / pass-through）。输入/输出 stack_features [batch, n_stacks, hidden_dim]；NHITS 的 MLP 块与 theta 生成在 bb_nhits_01 内部实现，本组件只做特征规范化与透传。",
+      "input_interface": {
+        "stack_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_stacks",
+            "hidden_dim"
+          ]
+        }
+      },
+      "output_interface": {
+        "stack_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_stacks",
+            "hidden_dim"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "in_nhits_01"
+        ],
+        "provides": [
+          "block_thetas"
+        ],
+        "compatible_with": [
+          "bb_nhits_01",
+          "bb_tmixer_01"
+        ],
+        "incompatible_with": [
+          "fe_itr_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "bb_nhits_01",
+      "name": "Doubly Residual Stack Backbone",
+      "category": "backbone_core",
+      "framework": "NHITS",
+      "description": "双重残差堆叠骨干网络。输入 stack_features [batch, n_stacks, hidden_dim]、pool_kernels 和 freq_downsample_factors；在 __init__ 中创建所有 NHITS 块（nn.ModuleList），每个块内部实现 MLP 与 backcast/forecast theta 生成；双重残差堆叠后输出 forecast_thetas 与 backcast_residuals。",
+      "input_interface": {
+        "stack_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_stacks",
+            "hidden_dim"
+          ]
+        },
+        "pool_kernels": {
+          "type": "list",
+          "items": {
+            "type": "int"
+          }
+        },
+        "freq_downsample_factors": {
+          "type": "list",
+          "items": {
+            "type": "int"
+          }
+        }
+      },
+      "output_interface": {
+        "forecast_thetas": {
+          "type": "list",
+          "items": {
+            "type": "float32",
+            "shape": [
+              "batch",
+              "forecast_coeff_dim"
+            ]
+          }
+        },
+        "backcast_residuals": {
+          "type": "list",
+          "items": {
+            "type": "float32",
+            "shape": [
+              "batch",
+              "seq_len",
+              "n_vars"
+            ]
+          },
+          "optional": true
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "fe_nhits_01"
+        ],
+        "provides": [
+          "hierarchical_thetas"
+        ],
+        "compatible_with": [
+          "oh_nhits_01",
+          "oh_general_01"
+        ],
+        "incompatible_with": [
+          "bb_itr_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "oh_nhits_01",
+      "name": "Hierarchical Interpolation Head with Denormalization",
+      "category": "output_head",
+      "framework": "NHITS",
+      "description": "分层插值输出头，将各块的forecast_theta插值并融合成最终预测。实现步骤：1. 输入各块的 forecast_theta 列表 [n_blocks, batch, forecast_coeff_dim]、池化核大小列表、下采样因子列表和标准化统计量；2. 对每个块的 forecast_theta 进行插值：使用 torch.nn.functional.interpolate 将系数上采样到目标预测长度 pred_len，scale_factor = pred_len / (forecast_coeff_dim // n_vars)，得到 [batch, pred_len, n_vars]；3. 将各块的预测求和（双重残差叠加原理）：final_forecast = Σ block_forecast_i；4. 反标准化：使用 dp_nhits_01 提供的 norm_stats 恢复原始数据尺度：final_forecast = final_forecast * norm_stats[:, :, 1].unsqueeze(1) + norm_stats[:, :, 0].unsqueeze(1)；5. 输出最终预测 [batch, pred_len, n_vars]。",
+      "input_interface": {
+        "forecast_thetas": {
+          "type": "list",
+          "items": {
+            "type": "float32",
+            "shape": [
+              "batch",
+              "forecast_coeff_dim"
+            ]
+          }
+        },
+        "norm_stats": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "2"
+          ]
+        }
+      },
+      "output_interface": {
+        "forecast": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "n_vars"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "bb_nhits_01"
+        ],
+        "provides": [
+          "forecast_output"
+        ],
+        "compatible_with": [
+          "lf_nhits_01",
+          "lf_general_01"
+        ],
+        "incompatible_with": [
+          "oh_itr_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "lf_nhits_01",
+      "name": "Hierarchical Loss Function",
+      "category": "loss_function",
+      "framework": "NHITS",
+      "description": "分层损失函数。实现步骤：1. 输入最终预测 [batch, pred_len, n_vars] 和目标 [batch, pred_len, n_vars]；2. 计算标准MSE预测损失：使用 torch.nn.functional.mse_loss；3. 可选：若启用中间监督，可对各块的重建损失或残差进行正则化，加权后与主损失相加；4. 输出标量损失值。默认实现可直接使用MSE。",
+      "input_interface": {
+        "predictions": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "n_vars"
+          ]
+        },
+        "targets": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "n_vars"
+          ]
+        }
+      },
+      "output_interface": {
+        "loss": {
+          "type": "float32",
+          "shape": []
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "oh_nhits_01"
+        ],
+        "provides": [
+          "training_loss"
+        ],
+        "compatible_with": [
+          "ts_nhits_01",
+          "ts_general_01"
+        ],
+        "incompatible_with": [
+          "lf_itr_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "ts_nhits_01",
+      "name": "NHITS Training Strategy",
+      "category": "training_strategy",
+      "framework": "NHITS",
+      "description": "NHITS专用训练策略。实现步骤：1. 支持堆栈类型配置（默认三个identity堆栈）；2. 支持池化核大小列表 n_pool_kernel_size（如 [2, 2, 1]）和下采样因子列表 n_freq_downsample（通常与池化核相同或可配置）；3. 支持池化模式选择（'max' 或 'avg'），对应 MaxPool1d 或 AvgPool1d；4. 支持插值模式选择（'linear', 'nearest', 'cubic'），对应 interpolate 的 mode 参数；5. 标准学习率调度（CosineAnnealingLR）和早停机制；6. 支持可逆实例归一化（RevIN）开关。",
+      "compatibility_rules": {
+        "requires": [
+          "lf_nhits_01"
+        ],
+        "provides": [
+          "training_protocol"
+        ],
+        "compatible_with": [
+          "inf_nhits_01",
+          "inf_general_01"
+        ],
+        "incompatible_with": [
+          "ts_itr_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "inf_nhits_01",
+      "name": "Hierarchical Inference Engine",
+      "category": "inference",
+      "framework": "NHITS",
+      "description": "分层推理引擎。实现步骤：1. 输入预处理：应用 dp_nhits_01 的多速率池化和标准化；2. 前向传播通过 in_nhits_01、fe_nhits_01、bb_nhits_01；3. 通过 oh_nhits_01 生成预测并进行反标准化；4. 支持批处理推理；5. 可选的各块预测贡献分析。",
+      "compatibility_rules": {
+        "requires": [
+          "ts_nhits_01"
+        ],
+        "provides": [
+          "inference_engine"
+        ],
+        "compatible_with": [],
+        "incompatible_with": [
+          "inf_itr_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "dp_wpmixer_01",
+      "name": "Multi-Level Wavelet Decomposition with RevIN Normalization",
+      "category": "data_preprocessing",
+      "framework": "WPMixer",
+      "description": "多级小波分解预处理，包含所有标准化操作。实现步骤：1. 输入原始序列 [batch, seq_len, n_vars]；2. 应用可逆实例归一化（RevIN）：沿时间维度计算每个变量的均值mean = x.mean(dim=1, keepdim=True) 和标准差 std = x.std(dim=1, keepdim=True) + 1e-5，执行标准化 x_norm = (x - mean) / std；3. **可学习的仿射变换：创建 affine_weight 和 affine_bias，形状必须为 [1, 1, n_vars]**，执行 x_norm = x_norm * affine_weight + affine_bias；4. 保存标准化统计量：将 mean 和 std 拼接为 norm_stats = torch.stack([mean.squeeze(1), std.squeeze(1)], dim=-1)，形状 [batch, n_vars, 2]；5. **重要：使用可微分的离散小波变换（DWT），通过卷积滤波器实现，需要正确处理多变量通道**；6. 定义小波滤波器：low_filter = torch.tensor([0.5, 0.5]).view(1, 1, 2)，high_filter = torch.tensor([0.5, -0.5]).view(1, 1, 2)；7. **多变量处理：对每个变量独立应用DWT，不能将变量作为通道输入。需要将输入从 [batch, seq_len, n_vars] 重塑为 [batch * n_vars, 1, seq_len] 进行卷积，然后重塑回 [batch, n_vars, seq_len//2]**；8. 第1级分解：输入 [batch, seq_len, n_vars]，经过DWT得到 approx1 [batch, seq_len//2, n_vars] 和 detail1 [batch, seq_len//2, n_vars]；9. 第i级分解：对上一级的approx系数重复步骤7-8，共level级；10. 输出：近似系数 [batch, seq_len//2^level, n_vars] 和细节系数列表 [detail1, detail2, ..., detail_level]，每个形状为 [batch, seq_len//2^i, n_vars]，以及标准化统计量。重要实现约束：必须使用可微分的DWT实现；**卷积时必须正确处理多变量通道，通过重塑分离每个变量**；affine_weight和affine_bias形状必须为 [1,1,n_vars]；所有操作必须在同一设备上。",
+      "input_interface": {
+        "raw_series": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "n_vars"
+          ]
+        }
+      },
+      "output_interface": {
+        "approximation": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len//2^level",
+            "n_vars"
+          ]
+        },
+        "detail_coeffs": {
+          "type": "list",
+          "items": {
+            "type": "float32",
+            "shape": [
+              "batch",
+              "seq_len//2^i",
+              "n_vars"
+            ]
+          }
+        },
+        "norm_stats": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "2"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [],
+        "provides": [
+          "wavelet_coefficients",
+          "norm_stats"
+        ],
+        "compatible_with": [
+          "in_wpmixer_01",
+          "in_fretts_01"
+        ],
+        "incompatible_with": [
+          "dp_tsn_01"
+        ]
+      },
+      "rep_in": "TOK",
+      "rep_out": "TOK"
+    },
+    {
+      "id": "in_wpmixer_01",
+      "name": "Resolution Branch Input Interface",
+      "category": "input_interface",
+      "framework": "WPMixer",
+      "description": "分辨率分支输入接口（通道独立）。输入 approximation [batch,L,n_vars] 和 detail 列表。patchify 必须这样实现：1. x = approximation.permute(0,2,1) 得到 [batch,n_vars,L]；2. patches = x.unfold(2, patch_len, stride) 得到 [batch,n_vars,n_patches,patch_len]；3. patches = patches.permute(0,2,1,3) 得到 [batch,n_patches,n_vars,patch_len]；4. 对每个变量 i，使用共享或独立 Linear(patch_len,d_model) 作用于 patches[:,:,i,:]，得到 [batch,n_patches,d_model]；5. n_patches=(L-patch_len)//stride+1。关键：Linear 的输入维必须是 patch_len=8；禁止把 unfold 放在时间维后再取 patches[:,i] 导致最后一维变成 n_patches；禁止 Linear(patch_len*n_vars,d_model)。输出 branch_features 列表和 patch_info。",
+      "input_interface": {
+        "approximation": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len//2^level",
+            "n_vars"
+          ]
+        },
+        "detail_coeffs": {
+          "type": "list",
+          "items": {
+            "type": "float32",
+            "shape": [
+              "batch",
+              "seq_len//2^i",
+              "n_vars"
+            ]
+          }
+        }
+      },
+      "output_interface": {
+        "branch_features": {
+          "type": "list",
+          "items": {
+            "type": "float32",
+            "shape": [
+              "batch",
+              "n_patches_i",
+              "d_model"
+            ]
+          }
+        },
+        "patch_info": {
+          "type": "dict",
+          "content": {
+            "patch_len": "int",
+            "stride": "int",
+            "n_patches_per_branch": "list"
+          }
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "dp_wpmixer_01"
+        ],
+        "provides": [
+          "branch_specific_features"
+        ],
+        "compatible_with": [
+          "fe_wpmixer_01",
+          "fe_fretts_01"
+        ],
+        "incompatible_with": [
+          "in_itr_01"
+        ]
+      },
+      "rep_in": "TOK",
+      "rep_out": "TOK"
+    },
+    {
+      "id": "fe_wpmixer_01",
+      "name": "Dual-Stage Mixer Processor",
+      "category": "feature_processor",
+      "framework": "WPMixer",
+      "description": "分支级混合器（列表输入输出）。输入 branch_features 列表，每个元素 [batch,n_patches_i,d_model]。FEWPMixer 必须保证两个混合子层都只作用于最后一维 d_model，绝对不要在 embed_mix 前后做 transpose，也不要把 n_patches_i 当成特征维。实现固定为：1. h=LayerNorm(x)；2. h=Linear(d_model,d_model*tfactor)->GELU->Linear(d_model*tfactor,d_model)(h)；3. x=x+h；4. h=LayerNorm(x)；5. h=Linear(d_model,d_model*dfactor)->GELU->Linear(d_model*dfactor,d_model)(h)；6. x=x+h；7. 输出 [batch,n_patches_i,d_model]。关键：patch_mix 和 embed_mix 的输入最后一维都必须是 d_model=32；如果当前张量最后维是 n_patches=5，说明发生了错误 transpose，必须先恢复为 [B,P,d_model]。禁止用 Linear(d_model,...) 作用于 n_patches 维。",
+      "input_interface": {
+        "branch_features": {
+          "type": "list",
+          "items": {
+            "type": "float32",
+            "shape": [
+              "batch",
+              "n_patches_i",
+              "d_model"
+            ]
+          }
+        }
+      },
+      "output_interface": {
+        "branch_features_list": {
+          "type": "list",
+          "items": {
+            "type": "float32",
+            "shape": [
+              "batch",
+              "n_patches_i",
+              "d_model"
+            ]
+          }
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "in_wpmixer_01"
+        ],
+        "provides": [
+          "mixed_branch_features"
+        ],
+        "compatible_with": [
+          "bb_wpmixer_01",
+          "bb_fretts_01"
+        ],
+        "incompatible_with": [
+          "fe_itr_01"
+        ]
+      },
+      "rep_in": "TOK",
+      "rep_out": "TOK"
+    },
+    {
+      "id": "bb_wpmixer_01",
+      "name": "Multi-Resolution Branch Backbone",
+      "category": "backbone_core",
+      "framework": "WPMixer",
+      "description": "多分辨率分支并行处理骨干网络。实现步骤：1. 输入多个分支的特征列表 [feat_approx, feat_detail1, ..., feat_detail_level]；2. **重要：分支总数 = level + 1（1个近似分支 + level个细节分支）**；3. **重要：为每个分支创建独立的 fe_wpmixer_01 处理器实例，每个处理器可以包含多个Mixer模块（由num_layers控制）**；4. 创建处理器列表 processors = nn.ModuleList([nn.Sequential(*[fe_wpmixer_01(d_model, tfactor, dfactor) for _ in range(num_layers)]) for _ in range(level + 1)])；5. 各分支并行应用各自的处理器：processed = processors[i](branch_features[i])；6. 所有分支处理完成后，收集输出特征列表；7. 输出各分支的混合特征列表，形状与输入相同。重要实现约束：分支之间不能混合信息，保持分辨率隔离；处理器数量必须等于分支数量（level + 1）；每个分支独立处理自己的特征。",
+      "input_interface": {
+        "branch_features_list": {
+          "type": "list",
+          "items": {
+            "type": "float32",
+            "shape": [
+              "batch",
+              "n_patches_i",
+              "d_model"
+            ]
+          }
+        }
+      },
+      "output_interface": {
+        "mixed_branches_list": {
+          "type": "list",
+          "items": {
+            "type": "float32",
+            "shape": [
+              "batch",
+              "n_patches_i",
+              "d_model"
+            ]
+          }
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "fe_wpmixer_01"
+        ],
+        "provides": [
+          "processed_branches"
+        ],
+        "compatible_with": [
+          "oh_wpmixer_01",
+          "oh_general_01"
+        ],
+        "incompatible_with": [
+          "bb_itr_01"
+        ]
+      },
+      "rep_in": "TOK",
+      "rep_out": "TOK"
+    },
+    {
+      "id": "oh_wpmixer_01",
+      "name": "Wavelet Reconstruction Head with Denormalization",
+      "category": "output_head",
+      "framework": "WPMixer",
+      "description": "小波重构输出头（逐通道）。输入 mixed_branches_list 长度是 (level+1)*n_vars；按尺度分组，每组 n_vars 个变量。第 j 个分支 scale=j//n_vars，var=j%n_vars；target_len=approx_len*(2**scale)，scale 只能 0..level，禁止 target_len=approx_len*(2**j)。fold(feats,target_len,var_idx) 只使用该变量，输出 [batch,target_len]。IDWT 必须使用 high 的实际长度：b,l,c=low.shape；dl=high.shape[1]；low_r=low.permute(0,2,1).reshape(b*c,1,l)；high_r=high.permute(0,2,1).reshape(b*c,1,dl)；把 low_r 和 high_r 分别插值到 2*l 和 2*dl（两者应满足 dl=2*l），再做卷积相加，恢复 [b,2*l,c]；绝对禁止用 low 的 l 去 reshape high（会报 shape [224,1,20] invalid for input size 8960）。最后截取 pred_len、反标准化并输出 [batch,pred_len,n_vars]。",
+      "input_interface": {
+        "mixed_branches_list": {
+          "type": "list",
+          "items": {
+            "type": "float32",
+            "shape": [
+              "batch",
+              "n_patches_i",
+              "d_model"
+            ]
+          }
+        },
+        "norm_stats": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "2"
+          ]
+        }
+      },
+      "output_interface": {
+        "forecast": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "n_vars"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "bb_wpmixer_01"
+        ],
+        "provides": [
+          "forecast_output"
+        ],
+        "compatible_with": [
+          "lf_wpmixer_01",
+          "lf_general_01"
+        ],
+        "incompatible_with": [
+          "oh_itr_01"
+        ]
+      },
+      "rep_in": "TOK",
+      "rep_out": "TOK"
+    },
+    {
+      "id": "lf_wpmixer_01",
+      "name": "Multi-Resolution Loss Function",
+      "category": "loss_function",
+      "framework": "WPMixer",
+      "description": "多分辨率损失函数。实现步骤：1. 输入预测 [batch, pred_len, n_vars] 和目标 [batch, pred_len]（只包含OT变量）；2. **重要：维度对齐，必须取 predictions[..., -1] 得到 [batch, pred_len]，因为模型预测了所有变量，但目标只包含OT变量**；3. 计算标准MSE预测损失；4. 可选：对各分支的系数预测与目标的小波系数计算辅助损失，提高训练稳定性；5. 输出标量损失值。重要实现约束：在训练循环中必须使用此自定义损失函数，不能使用 nn.MSELoss()，因为模型输出包含所有变量而目标只包含OT变量。",
+      "input_interface": {
+        "predictions": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "n_vars"
+          ]
+        },
+        "targets": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len"
+          ]
+        }
+      },
+      "output_interface": {
+        "loss": {
+          "type": "float32",
+          "shape": []
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "oh_wpmixer_01"
+        ],
+        "provides": [
+          "training_loss"
+        ],
+        "compatible_with": [
+          "ts_wpmixer_01",
+          "ts_general_01"
+        ],
+        "incompatible_with": [
+          "lf_itr_01"
+        ]
+      },
+      "rep_in": "TOK",
+      "rep_out": "TOK"
+    },
+    {
+      "id": "ts_wpmixer_01",
+      "name": "WPMixer Training Strategy",
+      "category": "training_strategy",
+      "framework": "WPMixer",
+      "description": "WPMixer专用训练策略。实现步骤：1. 支持小波类型配置和分解级数level配置；2. 支持Patch参数配置；3. 支持Mixer参数配置；4. 标准学习率调度和早停机制；5. 支持梯度裁剪；6. **重要：必须使用 lf_wpmixer_01 作为损失函数，因为模型输出 [batch, pred_len, n_vars] 而目标只包含OT变量 [batch, pred_len]**。",
+      "compatibility_rules": {
+        "requires": [
+          "lf_wpmixer_01"
+        ],
+        "provides": [
+          "training_protocol"
+        ],
+        "compatible_with": [
+          "inf_wpmixer_01",
+          "inf_general_01"
+        ],
+        "incompatible_with": [
+          "ts_itr_01"
+        ]
+      },
+      "rep_in": "TOK",
+      "rep_out": "TOK"
+    },
+    {
+      "id": "inf_wpmixer_01",
+      "name": "Multi-Resolution Inference Engine",
+      "category": "inference",
+      "framework": "WPMixer",
+      "description": "多分辨率推理引擎。实现步骤：1. 输入预处理：应用dp_wpmixer_01的可微分小波分解和标准化；2. 各分支并行前向传播；3. 通过oh_wpmixer_01的可微分逆小波变换重构预测并进行反归一化；4. 支持批处理推理；5. 可选的各分辨率分支贡献分析。",
+      "compatibility_rules": {
+        "requires": [
+          "ts_wpmixer_01"
+        ],
+        "provides": [
+          "inference_engine"
+        ],
+        "compatible_with": [],
+        "incompatible_with": [
+          "inf_itr_01"
+        ]
+      },
+      "rep_in": "TOK",
+      "rep_out": "TOK"
+    },
+    {
+      "id": "dp_patchtst_01",
+      "name": "Patch-based Segmentation",
+      "category": "data_preprocessing",
+      "framework": "PatchTST",
+      "description": "将时间序列分割为重叠的补丁。实现步骤：1. 定义补丁长度patch_len=16和步长stride=8；2. 滑动窗口分割：使用滑动窗口将序列分割为重叠补丁，窗口每次移动stride步长，得到多个重叠的补丁片段；3. 补丁归一化：对每个补丁独立计算均值和标准差，进行标准化处理(x - mean)/std，并保存每个补丁的均值和标准差用于后续反归一化；4. 补丁重组：将所有补丁沿新维度堆叠，形成补丁张量；5. 多变量处理：对每个变量维度独立进行上述补丁分割和归一化操作；6. 输出补丁张量[batch, n_patches, patch_len, n_vars] 以及对应的归一化统计量：均值 [batch, n_patches, 1, n_vars] 和标准差 [batch, n_patches, 1, n_vars]，其中n_patches = (seq_len - patch_len) // stride + 1。注意：stride=8是固定的，在重叠补丁融合时必须使用相同的stride值。",
+      "input_interface": {
+        "raw_series": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "n_vars"
+          ]
+        }
+      },
+      "output_interface": {
+        "patches": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_patches",
+            "patch_len",
+            "n_vars"
+          ]
+        },
+        "patch_means": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_patches",
+            "1",
+            "n_vars"
+          ]
+        },
+        "patch_stds": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_patches",
+            "1",
+            "n_vars"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [],
+        "provides": [
+          "time_patches",
+          "patch_stats"
+        ],
+        "compatible_with": [
+          "in_patchtst_01",
+          "oh_patchtst_01"
+        ],
+        "incompatible_with": [
+          "dp_mc_01"
+        ]
+      },
+      "rep_in": "TOK",
+      "rep_out": "TOK"
+    },
+    {
+      "id": "in_patchtst_01",
+      "name": "Patch Input Interface",
+      "category": "input_interface",
+      "framework": "PatchTST",
+      "description": "时间补丁输入接口（通道独立）。实现步骤：1. 输入补丁张量 [batch, n_patches, patch_len, n_vars]；2. 将张量重排为 [batch, n_vars, n_patches, patch_len]，对每个通道独立处理；3. 对每个通道的每个补丁做线性投影 Linear(patch_len, hidden_dim)，得到 [batch, n_vars, n_patches, hidden_dim]；4. 在通道维度取均值（或先拼接再投影）得到 [batch, n_patches, hidden_dim]；5. 添加补丁间位置编码 [1, max_patches, hidden_dim]；6. 层归一化后输出 [batch, n_patches, hidden_dim]。**禁止将 patch_len * n_vars 直接展平后投影**（这会混合通道信息并产生过大参数）。",
+      "input_interface": {
+        "patches": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_patches",
+            "patch_len",
+            "n_vars"
+          ]
+        }
+      },
+      "output_interface": {
+        "patch_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_patches",
+            "hidden_dim"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "dp_patchtst_01"
+        ],
+        "provides": [
+          "patch_based_features"
+        ],
+        "compatible_with": [
+          "fe_patchtst_01",
+          "fe_timefilter_01"
+        ],
+        "incompatible_with": [
+          "in_itr_01"
+        ]
+      },
+      "rep_in": "TOK",
+      "rep_out": "TOK"
+    },
+    {
+      "id": "fe_patchtst_01",
+      "name": "Patch Attention Processor",
+      "category": "feature_processor",
+      "framework": "PatchTST",
+      "description": "补丁级注意力处理。实现步骤：1. 输入补丁特征[batch, n_patches, hidden_dim]；2. 多头自注意力：在补丁维度应用注意力机制（可以使用PyTorch标准的nn.MultiheadAttention实现）；3. 补丁间关系建模：学习补丁间的依赖关系；4. 局部注意力：可选限制注意力范围以减少计算；5. 残差连接和层归一化；6. 门控前馈网络：使用FFN增强特征变换；7. 输出处理后的补丁特征[batch, n_patches, hidden_dim]。注意：实现时可以使用标准的Transformer模块，无需从头实现注意力机制。",
+      "input_interface": {
+        "patch_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_patches",
+            "hidden_dim"
+          ]
+        }
+      },
+      "output_interface": {
+        "processed_patches": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_patches",
+            "hidden_dim"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "in_patchtst_01"
+        ],
+        "provides": [
+          "enhanced_patch_features"
+        ],
+        "compatible_with": [
+          "bb_patchtst_01",
+          "bb_timefilter_01"
+        ],
+        "incompatible_with": [
+          "fe_tmixer_01"
+        ]
+      },
+      "rep_in": "TOK",
+      "rep_out": "TOK"
+    },
+    {
+      "id": "bb_patchtst_01",
+      "name": "Patch Transformer Backbone",
+      "category": "backbone_core",
+      "framework": "PatchTST",
+      "description": "补丁Transformer骨干网络。实现步骤：1. 输入处理后的补丁特征；2. 多层Transformer编码器堆叠：可以使用PyTorch标准的nn.TransformerEncoder或自定义多层注意力；3. 残差连接和层归一化；4. 补丁池化：可选地在深层进行补丁合并；5. 跨层特征融合：融合不同层的补丁特征；6. 补丁重要性学习：学习每个补丁的重要性权重；7. 输出补丁高级特征[batch, n_patches, hidden_dim]。注意：实现时可以使用标准Transformer模块堆叠，避免手动实现复杂维度操作。",
+      "input_interface": {
+        "processed_patches": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_patches",
+            "hidden_dim"
+          ]
+        }
+      },
+      "output_interface": {
+        "patch_output": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_patches",
+            "hidden_dim"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "fe_patchtst_01"
+        ],
+        "provides": [
+          "processed_patch_features"
+        ],
+        "compatible_with": [
+          "oh_patchtst_01",
+          "oh_general_01"
+        ],
+        "incompatible_with": [
+          "bb_itr_01"
+        ]
+      },
+      "rep_in": "TOK",
+      "rep_out": "TOK"
+    },
+    {
+      "id": "oh_patchtst_01",
+      "name": "Patch Reconstruction Head",
+      "category": "output_head",
+      "framework": "PatchTST",
+      "description": "补丁重建输出头（逐通道，含反归一化）。实现步骤：1. 输入补丁特征 [batch, n_patches, hidden_dim] 及 patch_means/patch_stds [batch, n_patches, 1, n_vars]；2. 对每个通道 i 独立：Linear(hidden_dim, patch_len) 得到 [batch, n_patches, patch_len]；3. **反补丁归一化**：parts = parts * patch_stds[:, :, 0, i].unsqueeze(-1) + patch_means[:, :, 0, i].unsqueeze(-1)；4. overlap-add（stride 与 dp 一致）重建 [batch, seq_len, n_vars]；5. 对每个变量 Linear(seq_len, pred_len) 得到 [batch, pred_len, n_vars]；6. 输出 [batch, pred_len, n_vars]。**禁止 patch_len*n_vars 展平；不要使用 norm_stats（本组件接口没有）**。",
+      "input_interface": {
+        "patch_output": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_patches",
+            "hidden_dim"
+          ]
+        },
+        "patch_means": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_patches",
+            "1",
+            "n_vars"
+          ]
+        },
+        "patch_stds": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_patches",
+            "1",
+            "n_vars"
+          ]
+        }
+      },
+      "output_interface": {
+        "forecast": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "n_vars"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "bb_patchtst_01",
+          "dp_patchtst_01"
+        ],
+        "provides": [
+          "forecast_output"
+        ],
+        "compatible_with": [
+          "lf_patchtst_01",
+          "lf_general_01"
+        ],
+        "incompatible_with": [
+          "oh_tmixer_01"
+        ]
+      },
+      "rep_in": "TOK",
+      "rep_out": "TOK"
+    },
+    {
+      "id": "lf_patchtst_01",
+      "name": "Patch-Based Loss",
+      "category": "loss_function",
+      "framework": "PatchTST",
+      "description": "基于 OT 的 MSE 损失。实现步骤：1. 输入 predictions [batch, pred_len, n_vars]、targets [batch, pred_len]；2. pred_ot = predictions[..., -1]；3. loss = F.mse_loss(pred_ot, targets)；4. 若传入 patch_features 也忽略，不要额外加补丁级/一致性损失。只输出标量 loss。",
+      "input_interface": {
+        "predictions": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "n_vars"
+          ]
+        },
+        "targets": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len"
+          ]
+        }
+      },
+      "output_interface": {
+        "loss": {
+          "type": "float32",
+          "shape": []
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "oh_patchtst_01"
+        ],
+        "provides": [
+          "training_loss"
+        ],
+        "compatible_with": [
+          "ts_patchtst_01",
+          "ts_general_01"
+        ],
+        "incompatible_with": [
+          "lf_itr_01"
+        ]
+      },
+      "rep_in": "TOK",
+      "rep_out": "TOK"
+    },
+    {
+      "id": "ts_patchtst_01",
+      "name": "Patch Training Strategy",
+      "category": "training_strategy",
+      "framework": "PatchTST",
+      "description": "PatchTST 训练策略（简化）。实现步骤：1. Adam（lr 0.001）；2. 5 个 epoch（调优）或 30 个 epoch（最终）；3. 基于内部验证 MSE 早停（patience 3）；4. 梯度裁剪 max_norm=1.0。**模型 forward 只返回预测 [batch, pred_len, n_vars]，不要返回 (predictions, patch_features) 元组**。",
+      "compatibility_rules": {
+        "requires": [
+          "lf_patchtst_01"
+        ],
+        "provides": [
+          "training_protocol"
+        ],
+        "compatible_with": [
+          "inf_patchtst_01",
+          "inf_general_01"
+        ],
+        "incompatible_with": [
+          "ts_itr_01"
+        ]
+      },
+      "rep_in": "TOK",
+      "rep_out": "TOK"
+    },
+    {
+      "id": "inf_patchtst_01",
+      "name": "Patch Inference Engine",
+      "category": "inference",
+      "framework": "PatchTST",
+      "description": "补丁推理引擎。实现步骤：1. 输入序列分割为补丁；2. 前向传播通过补丁Transformer；3. 补丁重建得到预测；4. 补丁重要性分析：识别关键时间区域；5. 自适应补丁选择：根据序列特性选择最佳补丁参数；6. 增量补丁推理：对新数据点更新补丁而不重建全部；7. 可解释性可视化：展示补丁注意力权重和贡献度。",
+      "compatibility_rules": {
+        "requires": [
+          "ts_patchtst_01"
+        ],
+        "provides": [
+          "inference_engine"
+        ],
+        "compatible_with": [],
+        "incompatible_with": [
+          "inf_itr_01"
+        ]
+      },
+      "rep_in": "TOK",
+      "rep_out": "TOK"
+    },
+    {
+      "id": "dp_fedformer_01",
+      "name": "Seasonal-Trend Decomposition with RevIN Normalization",
+      "category": "data_preprocessing",
+      "framework": "FEDformer",
+      "description": "季节趋势分解预处理，包含所有标准化操作。实现步骤：1. 输入原始序列 [batch, seq_len, n_vars]；2. 应用可逆实例归一化（RevIN）：沿时间维度计算每个变量的均值mean = x.mean(dim=1, keepdim=True) 和标准差 std = x.std(dim=1, keepdim=True) + 1e-5，执行标准化 x_norm = (x - mean) / std；3. **可学习的仿射变换：创建 affine_weight 和 affine_bias，形状必须为 [1, 1, n_vars]（注意：必须是 [1,1,n_vars] 而不是 [1,n_vars,1]，这样才能与 [batch, seq_len, n_vars] 正确广播。因为 x_norm 的形状是 [batch, seq_len, n_vars]，[1,1,n_vars] 可以在 batch 和 seq_len 维度上广播，而 [1,n_vars,1] 会导致维度1不匹配）**，执行 x_norm = x_norm * affine_weight + affine_bias；4. 保存标准化统计量：将 mean 和 std 拼接为 norm_stats = torch.stack([mean.squeeze(1), std.squeeze(1)], dim=-1)，形状 [batch, n_vars, 2]；5. **混合专家分解（MOE Decomp）：使用一组不同大小的平均滤波器（窗口大小默认为[24,48,96]），从输入序列中提取多个趋势分量。对每个窗口应用 nn.AvgPool1d(kernel_size=w, stride=1, padding=w//2) 得到 [batch, n_vars, seq_len] 的趋势分量，通过插值保证长度与 seq_len 一致**；6. 将多个趋势分量堆叠为 [batch, num_experts, n_vars, seq_len]；7. **创建可学习的专家权重 self.expert_weights = nn.Parameter(torch.ones(1, num_experts, 1, 1))，形状为 [1, num_experts, 1, 1] 便于广播。通过 softmax 在专家维度归一化：expert_probs = F.softmax(self.expert_weights, dim=1)，然后扩展到 [batch, num_experts, n_vars, seq_len]：expert_probs_expanded = expert_probs.expand(batch_size, -1, n_vars, seq_len)，与趋势分量相乘并求和，得到最终趋势分量 [batch, n_vars, seq_len]，转置为 [batch, seq_len, n_vars]**；8. 计算季节分量：seasonal = x_norm - trend；9. 输出趋势分量 [batch, seq_len, n_vars]、季节分量 [batch, seq_len, n_vars] 以及标准化统计量。重要实现约束：affine_weight和affine_bias形状必须为 [1,1,n_vars] 确保广播正确；专家权重形状为 [1, num_experts, 1, 1] 确保能在batch维度正确广播；多个趋势分量需通过插值对齐长度；必须保存每个样本的mean和std用于后续反标准化。",
+      "input_interface": {
+        "raw_series": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "n_vars"
+          ]
+        }
+      },
+      "output_interface": {
+        "trend": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "n_vars"
+          ]
+        },
+        "seasonal": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "n_vars"
+          ]
+        },
+        "norm_stats": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "2"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [],
+        "provides": [
+          "decomposed_components",
+          "norm_stats"
+        ],
+        "compatible_with": [
+          "in_fedformer_01",
+          "in_fretts_01"
+        ],
+        "incompatible_with": [
+          "dp_itr_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "in_fedformer_01",
+      "name": "Frequency-Enhanced Input Interface",
+      "category": "input_interface",
+      "framework": "FEDformer",
+      "description": "频域增强输入接口。实现步骤：1. 输入趋势分量和季节分量 [batch, seq_len, n_vars]；2. 对两个分量分别应用独立的线性嵌入层 self.trend_embedding = nn.Linear(n_vars, d_model) 和 self.seasonal_embedding = nn.Linear(n_vars, d_model)，得到 [batch, seq_len, d_model]；3. **添加可学习的位置编码：self.pos_encoding = nn.Parameter(torch.randn(1, seq_len, d_model))，通过切片 pos_encoding[:, :seq_len, :] 适配不同长度**；4. 将趋势和季节嵌入相加得到融合特征 [batch, seq_len, d_model]；5. 输出融合后的特征用于后续处理。",
+      "input_interface": {
+        "trend": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "n_vars"
+          ]
+        },
+        "seasonal": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "n_vars"
+          ]
+        }
+      },
+      "output_interface": {
+        "fed_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "d_model"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "dp_fedformer_01"
+        ],
+        "provides": [
+          "frequency_trend_features"
+        ],
+        "compatible_with": [
+          "fe_fedformer_01",
+          "fe_fretts_01"
+        ],
+        "incompatible_with": [
+          "in_itr_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "fe_fedformer_01",
+      "name": "Frequency Enhanced Block",
+      "category": "feature_processor",
+      "framework": "FEDformer",
+      "description": "频域增强块，可在时域和频域间转换并进行特征学习。实现步骤：1. 输入特征 [batch, seq_len, d_model]；2. **傅里叶变换：x_fft = torch.fft.rfft(x, dim=1)，得到 [batch, freq_len, d_model]，其中 freq_len = seq_len//2 + 1**；3. **频率采样：根据 mode_select 选择 modes 个频率分量。若 mode_select='random'，indices = torch.randperm(freq_len)[:modes]；若 mode_select='low'，indices = torch.arange(modes)。采样得到 x_fft_sampled = x_fft[:, indices, :]**；4. **频域变换：创建可学习的线性层 self.freq_transform = nn.Linear(d_model, d_model)，对实部和虚部分别应用：real_transformed = self.freq_transform(x_fft_sampled.real)，imag_transformed = self.freq_transform(x_fft_sampled.imag)，重组为复数张量**；5. **频域补全：创建零张量 x_fft_recon = torch.zeros_like(x_fft)，将变换后的分量放回采样位置**；6. **逆傅里叶变换：x_recon = torch.fft.irfft(x_fft_recon, n=seq_len, dim=1)，得到 [batch, seq_len, d_model]**；7. 残差连接：output = x + x_recon；8. 输出处理后的特征 [batch, seq_len, d_model]。重要实现约束：freq_len 必须根据 seq_len 动态计算；modes 必须 ≤ freq_len；频域变换的线性层输入输出维度均为 d_model；逆变换时必须指定 n=seq_len 确保时域长度正确。",
+      "input_interface": {
+        "fed_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "d_model"
+          ]
+        }
+      },
+      "output_interface": {
+        "fed_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "d_model"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "in_fedformer_01"
+        ],
+        "provides": [
+          "frequency_processed"
+        ],
+        "compatible_with": [
+          "bb_fedformer_01",
+          "bb_fretts_01"
+        ],
+        "incompatible_with": [
+          "fe_itr_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "bb_fedformer_01",
+      "name": "FEDformer Encoder-Decoder Backbone",
+      "category": "backbone_core",
+      "framework": "FEDformer",
+      "description": "FEDformer编码器-解码器骨干网络，包含多层频域增强块和频域注意力。实现步骤：1. 编码器部分：输入特征经 encoder_layers 个 FEB 块处理，每层输出形状保持 [batch, seq_len, d_model]；2. 解码器初始化：decoder_input = torch.zeros(batch_size, pred_len, d_model, device=x.device)；3. 解码器部分：经 decoder_layers 个 FEB 块处理；4. **频域增强注意力（FEA）：将编码器和解码器特征转换到频域，enc_freq = torch.fft.rfft(encoder_out, dim=1) 形状 [batch, freq_len_enc, d_model]（复数），dec_freq = torch.fft.rfft(decoder_out, dim=1) 形状 [batch, freq_len_dec, d_model]（复数），其中 freq_len_enc = seq_len//2+1，freq_len_dec = pred_len//2+1**；5. **重要：注意力机制只能处理实数张量，不能直接处理复数。需要将复数转换为实数表示：将 enc_freq 和 dec_freq 的实部和虚部分别拼接，得到实数张量 enc_freq_real = torch.cat([enc_freq.real, enc_freq.imag], dim=-1) 形状 [batch, freq_len_enc, d_model*2]，dec_freq_real = torch.cat([dec_freq.real, dec_freq.imag], dim=-1) 形状 [batch, freq_len_dec, d_model*2]**；6. **频域维度对齐：由于编码器和解码器的频域长度可能不同（freq_len_enc 和 freq_len_dec），需要在注意力计算前将编码器频域特征调整到与解码器相同的长度。具体做法：enc_freq_real = enc_freq_real.transpose(1, 2) 得到 [batch, d_model*2, freq_len_enc]，通过 self.freq_dim_adjust = nn.Linear(freq_len_enc, freq_len_dec) 调整到 [batch, d_model*2, freq_len_dec]，再转置回 [batch, freq_len_dec, d_model*2]**；7. **频域交叉注意力（实数版）：attn_freq_real, _ = self.cross_attention(dec_freq_real, enc_freq_real, enc_freq_real)，其中 cross_attention 的输入维度需调整为 d_model*2，输出维度保持 d_model*2**；8. **分离实部和虚部：将注意力输出分离回实部和虚部，split_size = attn_freq_real.shape[-1] // 2，attn_real = attn_freq_real[:, :, :split_size]，attn_imag = attn_freq_real[:, :, split_size:]，重组为复数 attn_freq = torch.complex(attn_real, attn_imag)**；9. **逆傅里叶变换：attn_time = torch.fft.irfft(attn_freq, n=pred_len, dim=1)**；10. 解码器输出与注意力结果相加：decoder_out = decoder_out + attn_time；11. **趋势分量累加：trend = trend + self.trend_projection(decoder_out)，其中 trend_projection 为 nn.Linear(d_model, d_model)**；12. 输出编码器最终特征 [batch, seq_len, d_model] 和解码器输出 [batch, pred_len, d_model]。重要实现约束：注意力机制只能处理实数，必须通过实虚部拼接转换；cross_attention 的输入输出维度需设置为 d_model*2；**频域维度对齐必须在注意力计算之前对编码器特征进行，而不是在注意力之后对输出进行调整**；freq_len_enc 和 freq_len_dec 需根据 seq_len 和 pred_len 动态计算。",
+      "input_interface": {
+        "fed_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "d_model"
+          ]
+        }
+      },
+      "output_interface": {
+        "encoder_output": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "d_model"
+          ]
+        },
+        "decoder_output": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "d_model"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "fe_fedformer_01"
+        ],
+        "provides": [
+          "processed_fed_features"
+        ],
+        "compatible_with": [
+          "oh_fedformer_01",
+          "oh_general_01"
+        ],
+        "incompatible_with": [
+          "bb_itr_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "oh_fedformer_01",
+      "name": "Frequency-Trend Reconstruction Head with Denormalization",
+      "category": "output_head",
+      "framework": "FEDformer",
+      "description": "频域趋势重建输出头，将解码器输出映射到预测序列。实现步骤：1. 输入解码器输出 [batch, pred_len, d_model] 和 dp_fedformer_01 提供的 norm_stats [batch, n_vars, 2]；2. 通过线性层 self.projection = nn.Linear(d_model, n_vars) 将特征投影回变量空间，得到 [batch, pred_len, n_vars]；3. **反归一化：使用 dp_fedformer_01 的 affine_weight 和 affine_bias（形状 [1,1,n_vars]）以及 norm_stats。将 affine_weight 和 affine_bias 扩展为 [batch, pred_len, n_vars]，执行 denorm = (predictions - affine_bias_expanded) / (affine_weight_expanded + 1e-8) * std + mean，其中 mean = norm_stats[..., 0].unsqueeze(1)，std = norm_stats[..., 1].unsqueeze(1)**；4. 输出最终预测 [batch, pred_len, n_vars]。",
+      "input_interface": {
+        "decoder_output": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "d_model"
+          ]
+        },
+        "norm_stats": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "2"
+          ]
+        }
+      },
+      "output_interface": {
+        "forecast": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "n_vars"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "bb_fedformer_01"
+        ],
+        "provides": [
+          "forecast_output"
+        ],
+        "compatible_with": [
+          "lf_fedformer_01",
+          "lf_general_01"
+        ],
+        "incompatible_with": [
+          "oh_itr_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "lf_fedformer_01",
+      "name": "Frequency-Trend Loss",
+      "category": "loss_function",
+      "framework": "FEDformer",
+      "description": "频域趋势损失函数。实现步骤：1. 输入预测 [batch, pred_len, n_vars] 和目标 [batch, pred_len]（只包含目标变量OT）；2. **重要：预测可能是 [batch, pred_len, n_vars] 包含所有变量，目标只包含OT列。需要确保维度匹配：如果预测是 [batch, pred_len, n_vars]，取 predictions[..., -1] 得到 [batch, pred_len]；如果预测已经是 [batch, pred_len]，直接使用**；3. 计算标准MSE损失：loss = F.mse_loss(predictions_ot, targets)；4. 输出标量损失值。",
+      "input_interface": {
+        "predictions": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "n_vars"
+          ]
+        },
+        "targets": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len"
+          ]
+        }
+      },
+      "output_interface": {
+        "loss": {
+          "type": "float32",
+          "shape": []
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "oh_fedformer_01"
+        ],
+        "provides": [
+          "training_loss"
+        ],
+        "compatible_with": [
+          "ts_fedformer_01",
+          "ts_general_01"
+        ],
+        "incompatible_with": [
+          "lf_itr_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "ts_fedformer_01",
+      "name": "FEDformer Training Strategy",
+      "category": "training_strategy",
+      "framework": "FEDformer",
+      "description": "通用训练策略。实现步骤：1. Adam 优化器（lr 默认 0.001）；2. 余弦退火或 ReduceLROnPlateau 学习率调度；3. 基于内部验证损失的早停（patience 3）；4. 梯度裁剪（max_norm=1.0）；5. 可选混合精度。**该组件为通用训练策略，不绑定任何特定框架或组件；损失函数必须使用所选 lf_* 组件（criterion 传入），不得使用 nn.MSELoss() 替代 lf_* 组件**。",
+      "compatibility_rules": {
+        "requires": [
+          "lf_fedformer_01"
+        ],
+        "provides": [
+          "training_protocol"
+        ],
+        "compatible_with": [
+          "inf_fedformer_01",
+          "inf_general_01"
+        ],
+        "incompatible_with": [
+          "ts_itr_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "inf_fedformer_01",
+      "name": "FEDformer Inference Engine",
+      "category": "inference",
+      "framework": "FEDformer",
+      "description": "通用推理引擎。实现步骤：1. 将模型设为 eval 模式；2. 在给定 DataLoader 上批量前向推理；3. 收集预测并拼接为 [N, pred_len, n_vars]；4. 若模型输出为标准化空间，需调用所选 dp_* 组件的反标准化逻辑（norm_stats）后再保存；5. 不绑定任何特定框架或组件。",
+      "compatibility_rules": {
+        "requires": [
+          "ts_fedformer_01"
+        ],
+        "provides": [
+          "inference_engine"
+        ],
+        "compatible_with": [],
+        "incompatible_with": [
+          "inf_itr_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "dp_dlinear_01",
+      "name": "Seasonal-Trend Decomposition with RevIN Normalization",
+      "category": "data_preprocessing",
+      "framework": "DLinear",
+      "description": "季节趋势分解预处理，包含所有标准化操作。实现步骤：1. 输入原始序列 [batch, seq_len, n_vars]；2. 应用可逆实例归一化（RevIN）：沿时间维度计算每个变量的均值和标准差，进行标准化处理，保存统计量 [batch, n_vars, 2] 用于后续反归一化[citation:3]；3. **可学习的仿射变换：创建 affine_weight 和 affine_bias，形状必须为 [1, 1, n_vars]（注意：必须是 [1,1,n_vars] 而不是 [1,n_vars,1]，这样才能与 [batch, seq_len, n_vars] 正确广播）**，执行 x_norm = x_norm * affine_weight + affine_bias；4. 趋势分解：使用移动平均提取趋势分量，通过torch.nn.AvgPool1d实现，kernel_size=moving_avg（默认25），stride=1，padding采用镜像填充以保持序列长度；5. 季节分量计算：从标准化序列中减去趋势分量得到季节分量；6. 输出趋势分量 [batch, seq_len, n_vars]、季节分量 [batch, seq_len, n_vars] 以及标准化统计量。注意：所有标准化操作在此组件完成，允许使用torch.nn.AvgPool1d、F.pad等标准函数[citation:6]。",
+      "input_interface": {
+        "raw_series": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "n_vars"
+          ]
+        }
+      },
+      "output_interface": {
+        "trend": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "n_vars"
+          ]
+        },
+        "seasonal": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "n_vars"
+          ]
+        },
+        "norm_stats": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "2"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [],
+        "provides": [
+          "decomposed_components",
+          "norm_stats"
+        ],
+        "compatible_with": [
+          "in_dlinear_01",
+          "in_tmixer_01"
+        ],
+        "incompatible_with": []
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "in_dlinear_01",
+      "name": "Component Linear Embedding Interface",
+      "category": "input_interface",
+      "framework": "DLinear",
+      "description": "分量线性嵌入输入接口。实现步骤：1. 输入趋势分量和季节分量 [batch, seq_len, n_vars]；2. 对两个分量分别应用独立的线性嵌入层 Linear(n_vars, d_model)（若individual=False共享参数，若individual=True则为每个变量创建独立线性层[citation:1][citation:10]）；3. 可选：添加可学习的位置编码；4. 输出嵌入后的趋势特征和季节特征，形状均为 [batch, seq_len, d_model]。",
+      "input_interface": {
+        "trend": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "n_vars"
+          ]
+        },
+        "seasonal": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "n_vars"
+          ]
+        }
+      },
+      "output_interface": {
+        "trend_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "d_model"
+          ]
+        },
+        "seasonal_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "d_model"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "dp_dlinear_01"
+        ],
+        "provides": [
+          "component_embeddings"
+        ],
+        "compatible_with": [
+          "fe_dlinear_01",
+          "fe_tmixer_01"
+        ],
+        "incompatible_with": [
+          "in_itr_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "fe_dlinear_01",
+      "name": "Simple Linear Feature Processor",
+      "category": "feature_processor",
+      "framework": "DLinear",
+      "description": "简单线性特征处理层（DLinear本身无需复杂特征处理，此层可跳过或仅作维度调整）。实现步骤：1. 输入趋势特征和季节特征 [batch, seq_len, d_model]；2. 可选：应用层归一化稳定训练；3. 可选：通过线性层调整特征维度；4. 输出处理后的特征，形状不变。注：DLinear原始架构中，分解后的分量直接送入输出头的线性层，因此此处理器在实际使用时可为恒等映射。",
+      "input_interface": {
+        "trend_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "d_model"
+          ]
+        },
+        "seasonal_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "d_model"
+          ]
+        }
+      },
+      "output_interface": {
+        "trend_processed": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "d_model"
+          ]
+        },
+        "seasonal_processed": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "d_model"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "in_dlinear_01"
+        ],
+        "provides": [
+          "processed_components"
+        ],
+        "compatible_with": [
+          "bb_dlinear_01",
+          "bb_tmixer_01"
+        ],
+        "incompatible_with": [
+          "fe_itr_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "bb_dlinear_01",
+      "name": "DLinear Backbone (Identity)",
+      "category": "backbone_core",
+      "framework": "DLinear",
+      "description": "DLinear骨干网络（实际为恒等映射，特征无需进一步处理）。实现步骤：1. 输入处理后的趋势特征和季节特征；2. 直接透传，不进行任何变换；3. 输出特征不变。注：DLinear的核心处理在输出头完成，骨干部分仅为占位以保持架构一致。",
+      "input_interface": {
+        "trend_processed": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "d_model"
+          ]
+        },
+        "seasonal_processed": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "d_model"
+          ]
+        }
+      },
+      "output_interface": {
+        "trend_backbone": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "d_model"
+          ]
+        },
+        "seasonal_backbone": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "d_model"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "fe_dlinear_01"
+        ],
+        "provides": [
+          "backbone_components"
+        ],
+        "compatible_with": [
+          "oh_dlinear_01",
+          "oh_general_01"
+        ],
+        "incompatible_with": [
+          "bb_itr_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "oh_dlinear_01",
+      "name": "Linear Projection Head with Denormalization",
+      "category": "output_head",
+      "framework": "DLinear",
+      "description": "线性投影输出头（逐变量）。实现步骤：1. 输入趋势特征和季节特征 [batch, seq_len, d_model] 以及 norm_stats [batch, n_vars, 2]；2. 先用 Linear(d_model, n_vars) 将每个时间步的特征投影到变量空间，得到 [batch, seq_len, n_vars]；3. 对每个变量独立使用 Linear(seq_len, pred_len)（共享或独立权重），得到趋势预测和季节预测 [batch, pred_len, n_vars]；4. 两者相加得到最终预测；5. 使用 norm_stats[..., 0].unsqueeze(1) 和 norm_stats[..., 1].unsqueeze(1) 反标准化；6. 输出 [batch, pred_len, n_vars]。**禁止使用 Linear(seq_len * d_model, pred_len * n_vars) 这类超大线性层**（参数爆炸且过拟合）。",
+      "input_interface": {
+        "trend_backbone": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "d_model"
+          ]
+        },
+        "seasonal_backbone": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "d_model"
+          ]
+        },
+        "norm_stats": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "2"
+          ]
+        }
+      },
+      "output_interface": {
+        "forecast": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "n_vars"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "bb_dlinear_01"
+        ],
+        "provides": [
+          "forecast_output"
+        ],
+        "compatible_with": [
+          "lf_dlinear_01",
+          "lf_general_01"
+        ],
+        "incompatible_with": [
+          "oh_itr_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "lf_dlinear_01",
+      "name": "Standard MSE Loss",
+      "category": "loss_function",
+      "framework": "DLinear",
+      "description": "标准MSE损失函数。实现步骤：1. 输入预测 [batch, pred_len, n_vars] 和目标 [batch, pred_len]（只包含目标变量OT）；2. **重要：预测可能是 [batch, pred_len, n_vars] 包含所有变量，或 [batch, pred_len, 1] 只包含目标变量。目标总是 [batch, pred_len]。需要确保维度匹配：如果预测是 [batch, pred_len, n_vars]，可以取 predictions[..., -1:] 得到 [batch, pred_len, 1] 再压缩为 [batch, pred_len]；如果预测已经是 [batch, pred_len, 1]，直接使用 predictions.squeeze(-1) 得到 [batch, pred_len]**；3. 计算MSE损失；4. 输出标量损失值。可选添加趋势/季节分量损失作为辅助监督。",
+      "input_interface": {
+        "predictions": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "n_vars"
+          ]
+        },
+        "targets": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len"
+          ]
+        }
+      },
+      "output_interface": {
+        "loss": {
+          "type": "float32",
+          "shape": []
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "oh_dlinear_01"
+        ],
+        "provides": [
+          "training_loss"
+        ],
+        "compatible_with": [
+          "ts_dlinear_01",
+          "ts_general_01"
+        ],
+        "incompatible_with": [
+          "lf_itr_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "ts_dlinear_01",
+      "name": "DLinear Training Strategy",
+      "category": "training_strategy",
+      "framework": "DLinear",
+      "description": "DLinear专用训练策略。实现步骤：1. 支持moving_avg窗口大小配置（默认25，需为奇数）[citation:1][citation:8]；2. 支持individual模式配置（是否每个变量独立线性层）[citation:2]；3. 支持use_revin开关（是否使用RevIN标准化）[citation:5]；4. 标准学习率调度和早停机制；5. 支持梯度裁剪和混合精度训练。",
+      "compatibility_rules": {
+        "requires": [
+          "lf_dlinear_01"
+        ],
+        "provides": [
+          "training_protocol"
+        ],
+        "compatible_with": [
+          "inf_dlinear_01",
+          "inf_general_01"
+        ],
+        "incompatible_with": [
+          "ts_itr_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "inf_dlinear_01",
+      "name": "DLinear Inference Engine",
+      "category": "inference",
+      "framework": "DLinear",
+      "description": "DLinear推理引擎。实现步骤：1. 输入预处理：应用dp_dlinear_01的分解和标准化；2. 前向传播通过各层；3. 通过oh_dlinear_01生成预测并进行反归一化；4. 支持批处理推理；5. 可选的趋势/季节分量可视化。",
+      "compatibility_rules": {
+        "requires": [
+          "ts_dlinear_01"
+        ],
+        "provides": [
+          "inference_engine"
+        ],
+        "compatible_with": [],
+        "incompatible_with": [
+          "inf_itr_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "dp_lightts_01",
+      "name": "Dual Sampling Preprocessor with RevIN Normalization",
+      "category": "data_preprocessing",
+      "framework": "LightTS",
+      "description": "双采样策略预处理，包含连续采样和间隔采样两种降采样方式，以及所有标准化操作。实现步骤：1. 输入原始序列 [batch, seq_len, n_vars]；2. 应用可逆实例归一化（RevIN）：沿时间维度计算每个变量的均值mean = x.mean(dim=1, keepdim=True) 和标准差 std = x.std(dim=1, keepdim=True) + 1e-5，执行标准化 x_norm = (x - mean) / std；3. **可学习的仿射变换：创建 affine_weight 和 affine_bias，形状必须为 [1, 1, n_vars]（注意：必须是 [1,1,n_vars] 而不是 [1,n_vars,1]，这样才能与 [batch, seq_len, n_vars] 正确广播。因为 x_norm 的形状是 [batch, seq_len, n_vars]，[1,1,n_vars] 可以在 batch 和 seq_len 维度上广播，而 [1,n_vars,1] 会导致维度1不匹配）**，执行 x_norm = x_norm * affine_weight + affine_bias；4. 保存标准化统计量：将 mean 和 std 拼接为 norm_stats = torch.stack([mean.squeeze(1), std.squeeze(1)], dim=-1)，形状 [batch, n_vars, 2]；5. 连续采样（Continuous Sampling）：将序列重塑为 [batch, num_chunks, chunk_size, n_vars]，其中 chunk_size 为采样块大小（默认24），num_chunks = seq_len // chunk_size，用于捕捉短期局部模式；6. 间隔采样（Interval Sampling）：将序列重塑为 [batch, chunk_size, num_chunks, n_vars]，通过间隔采样捕捉长期依赖关系；7. 输出连续采样特征 [batch, num_chunks, chunk_size, n_vars]、间隔采样特征 [batch, chunk_size, num_chunks, n_vars] 以及标准化统计量。重要实现约束：affine_weight和affine_bias形状必须为 [1,1,n_vars] 确保广播正确，这是最常见的维度错误来源；必须保存每个样本的mean和std用于后续反标准化；std添加1e-5防止除零；chunk_size默认24。",
+      "input_interface": {
+        "raw_series": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "n_vars"
+          ]
+        }
+      },
+      "output_interface": {
+        "continuous_samples": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "num_chunks",
+            "chunk_size",
+            "n_vars"
+          ]
+        },
+        "interval_samples": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "chunk_size",
+            "num_chunks",
+            "n_vars"
+          ]
+        },
+        "norm_stats": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "2"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [],
+        "provides": [
+          "dual_sampled_features",
+          "norm_stats"
+        ],
+        "compatible_with": [
+          "in_lightts_01"
+        ],
+        "incompatible_with": [
+          "dp_timefilter_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "in_lightts_01",
+      "name": "Dual Sampling Input Interface",
+      "category": "input_interface",
+      "framework": "LightTS",
+      "description": "双采样输入接口。关键维度约定：最终输出必须为 [batch*n_vars, num_chunks, chunk_size]，最后一维是 chunk_size=24，不是 num_chunks。实现步骤：1. 输入连续采样 [batch,num_chunks,chunk_size,n_vars] 和间隔采样 [batch,chunk_size,num_chunks,n_vars]；2. 连续采样 permute(0,3,1,2) 得到 [batch,n_vars,num_chunks,chunk_size]；间隔采样 permute(0,3,1,2) 得到 [batch,n_vars,chunk_size,num_chunks]，再 transpose(1,2) 得到 [batch,n_vars,num_chunks,chunk_size]；3. 两者分别 reshape 为 [batch*n_vars,num_chunks,chunk_size]；4. 输出 continuous_features 和 interval_features，形状均为 [batch*n_vars,num_chunks,chunk_size]。禁止输出 [batch*n_vars,chunk_size,num_chunks]；后续 IEBlock 的 time_proj 必须按最后一维 chunk_size 构造。",
+      "input_interface": {
+        "continuous_samples": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "num_chunks",
+            "chunk_size",
+            "n_vars"
+          ]
+        },
+        "interval_samples": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "chunk_size",
+            "num_chunks",
+            "n_vars"
+          ]
+        }
+      },
+      "output_interface": {
+        "continuous_features": {
+          "type": "float32",
+          "shape": [
+            "batch * n_vars",
+            "chunk_size",
+            "num_chunks"
+          ]
+        },
+        "interval_features": {
+          "type": "float32",
+          "shape": [
+            "batch * n_vars",
+            "chunk_size",
+            "num_chunks"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "dp_lightts_01"
+        ],
+        "provides": [
+          "reshaped_samples"
+        ],
+        "compatible_with": [
+          "fe_lightts_01"
+        ],
+        "incompatible_with": [
+          "in_itr_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "fe_lightts_01",
+      "name": "Information Exchange Block (IEBlock)",
+      "category": "feature_processor",
+      "framework": "LightTS",
+      "description": "信息交换块 IEBlock。输入 continuous_features / interval_features 均为 [batch*n_vars, num_chunks, chunk_size]，最后一维必须是 chunk_size=24。IEBlock 简化实现：time_proj = nn.Linear(chunk_size, hid_dim)；out_proj = nn.Linear(hid_dim, F_dim)；forward(x) 先 h=time_proj(x)，再 h=out_proj(h)，最后 h=h.transpose(1,2)，输出 [batch*n_vars, F_dim, num_chunks]。不要创建会与 chunk_size/num_chunks 混淆的 channel_proj，不要在 time_proj 之前把 num_chunks 放到最后一维；两路分别应用同一结构的 IEBlock，输出 continuous_processed / interval_processed 形状为 [batch*n_vars, F_dim, num_chunks]。",
+      "input_interface": {
+        "continuous_features": {
+          "type": "float32",
+          "shape": [
+            "batch * n_vars",
+            "chunk_size",
+            "num_chunks"
+          ]
+        },
+        "interval_features": {
+          "type": "float32",
+          "shape": [
+            "batch * n_vars",
+            "chunk_size",
+            "num_chunks"
+          ]
+        }
+      },
+      "output_interface": {
+        "continuous_processed": {
+          "type": "float32",
+          "shape": [
+            "batch * n_vars",
+            "F",
+            "num_chunks"
+          ]
+        },
+        "interval_processed": {
+          "type": "float32",
+          "shape": [
+            "batch * n_vars",
+            "F",
+            "num_chunks"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "in_lightts_01"
+        ],
+        "provides": [
+          "ieblock_processed"
+        ],
+        "compatible_with": [
+          "bb_lightts_01"
+        ],
+        "incompatible_with": [
+          "fe_itr_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "bb_lightts_01",
+      "name": "Dual IEBlock Backbone",
+      "category": "backbone_core",
+      "framework": "LightTS",
+      "description": "双 IEBlock 骨干：输入 continuous_processed / interval_processed，拼接后在特征维融合，重塑为 [batch, 2*F, n_vars]，输出 fused_features。",
+      "input_interface": {
+        "continuous_processed": {
+          "type": "float32",
+          "shape": [
+            "batch * n_vars",
+            "F",
+            "num_chunks"
+          ]
+        },
+        "interval_processed": {
+          "type": "float32",
+          "shape": [
+            "batch * n_vars",
+            "F",
+            "num_chunks"
+          ]
+        }
+      },
+      "output_interface": {
+        "fused_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "2 * F",
+            "n_vars"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "fe_lightts_01"
+        ],
+        "provides": [
+          "fused_dual_features"
+        ],
+        "compatible_with": [
+          "oh_lightts_01",
+          "oh_general_01"
+        ],
+        "incompatible_with": [
+          "bb_itr_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "oh_lightts_01",
+      "name": "Prediction Head with Highway Connection and Denormalization",
+      "category": "output_head",
+      "framework": "LightTS",
+      "description": "预测输出头，包含自回归highway连接和反归一化。实现步骤：1. 输入融合特征 [B, 2 * F, N]；2. 应用第三个IEBlock（可选）或直接通过线性层 Linear(2 * F, pred_len) 映射到预测长度，得到 [B, pred_len, N]；3. 计算自回归highway分支：对原始输入应用线性层 Linear(seq_len, pred_len)，得到 [B, pred_len, N]；4. 将两个预测结果相加：out = out + highway；5. 反归一化：使用dp_lightts_01提供的norm_stats恢复原始数据尺度；6. 输出最终预测 [batch, pred_len, n_vars]。",
+      "input_interface": {
+        "fused_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "2 * F",
+            "n_vars"
+          ]
+        },
+        "norm_stats": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "2"
+          ]
+        }
+      },
+      "output_interface": {
+        "forecast": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "n_vars"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "bb_lightts_01"
+        ],
+        "provides": [
+          "forecast_output"
+        ],
+        "compatible_with": [
+          "lf_lightts_01",
+          "lf_general_01"
+        ],
+        "incompatible_with": [
+          "oh_itr_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "lf_lightts_01",
+      "name": "Standard MSE Loss",
+      "category": "loss_function",
+      "framework": "LightTS",
+      "description": "标准MSE损失函数。实现步骤：1. 输入预测 [batch, pred_len, n_vars] 和目标 [batch, pred_len]（只包含目标变量OT）；2. **重要：预测可能是 [batch, pred_len, n_vars] 包含所有变量，目标只包含OT列。需要确保维度匹配：如果预测是 [batch, pred_len, n_vars]，取 predictions[..., -1] 得到 [batch, pred_len]；如果预测已经是 [batch, pred_len]，直接使用**；3. 计算MSE损失；4. 输出标量损失值。",
+      "input_interface": {
+        "predictions": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "n_vars"
+          ]
+        },
+        "targets": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len"
+          ]
+        }
+      },
+      "output_interface": {
+        "loss": {
+          "type": "float32",
+          "shape": []
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "oh_lightts_01"
+        ],
+        "provides": [
+          "training_loss"
+        ],
+        "compatible_with": [
+          "ts_lightts_01",
+          "ts_general_01"
+        ],
+        "incompatible_with": [
+          "lf_itr_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "ts_lightts_01",
+      "name": "LightTS Training Strategy",
+      "category": "training_strategy",
+      "framework": "LightTS",
+      "description": "LightTS专用训练策略。实现步骤：1. 支持chunk_size配置（默认24）；2. 支持IEBlock中hid_dim、F等维度配置；3. 支持是否启用highway连接；4. 标准学习率调度和早停机制；5. 支持梯度裁剪和混合精度训练。",
+      "compatibility_rules": {
+        "requires": [
+          "lf_lightts_01"
+        ],
+        "provides": [
+          "training_protocol"
+        ],
+        "compatible_with": [
+          "inf_lightts_01",
+          "inf_general_01"
+        ],
+        "incompatible_with": [
+          "ts_itr_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "inf_lightts_01",
+      "name": "LightTS Inference Engine",
+      "category": "inference",
+      "framework": "LightTS",
+      "description": "LightTS推理引擎。实现步骤：1. 输入预处理：应用dp_lightts_01的双采样和标准化；2. 前向传播通过各层；3. 通过oh_lightts_01生成预测并进行反归一化；4. 支持批处理推理。",
+      "compatibility_rules": {
+        "requires": [
+          "ts_lightts_01"
+        ],
+        "provides": [
+          "inference_engine"
+        ],
+        "compatible_with": [],
+        "incompatible_with": [
+          "inf_itr_01"
+        ]
+      },
+      "rep_in": "MULTI",
+      "rep_out": "MULTI"
+    },
+    {
+      "id": "dp_tsrm_01",
+      "name": "Channel-Independent RevIN Normalization",
+      "category": "data_preprocessing",
+      "framework": "TSRM",
+      "description": "通道独立可逆实例归一化。实现步骤：1. 输入原始序列 [batch, seq_len, n_vars]；2. 对每个变量（通道）独立计算均值和标准差：mean = x.mean(dim=1, keepdim=True)，std = x.std(dim=1, keepdim=True) + eps；3. 应用z-score标准化：x_norm = (x - mean) / std；4. 保存每个通道的统计量 [batch, n_vars, 2]（mean和std）用于后续反归一化；5. 输出归一化序列和统计量。反归一化方法：x_denorm = (x_norm * std) + mean。允许使用 torch.mean、torch.std 等标准函数。",
+      "input_interface": {
+        "raw_series": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "n_vars"
+          ]
+        }
+      },
+      "output_interface": {
+        "normalized": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "n_vars"
+          ]
+        },
+        "norm_stats": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "2"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [],
+        "provides": [
+          "channel_independent_normalized",
+          "norm_stats"
+        ],
+        "compatible_with": [
+          "in_tsrm_01",
+          "in_itr_01",
+          "in_mc_01"
+        ],
+        "incompatible_with": [
+          "dp_mc_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "in_tsrm_01",
+      "name": "Channel-Independent Input Interface",
+      "category": "input_interface",
+      "framework": "TSRM",
+      "description": "通道独立输入接口。实现步骤：1. 输入归一化序列 [batch, seq_len, n_vars]；2. 维度转置：将输入转置为 [batch, n_vars, seq_len]，使每个通道的序列在最后一维；3. 对每个通道独立应用线性层：使用 nn.Linear(seq_len, d_model) 将每个通道的序列长度映射到 d_model 维度，得到 [batch, n_vars, d_model]；4. 创建可学习的位置编码：nn.Parameter(torch.randn(1, d_model))，通过广播添加到所有通道；5. 添加通道特定的可学习偏置：nn.Parameter(torch.zeros(1, n_vars, d_model))；6. 输出嵌入后的通道特征 [batch, n_vars, d_model]。注意：每个通道使用相同的线性层（共享权重）或独立线性层（如需要可配置）。",
+      "input_interface": {
+        "normalized": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "n_vars"
+          ]
+        }
+      },
+      "output_interface": {
+        "embedded_channels": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "d_model"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "dp_tsrm_01"
+        ],
+        "provides": [
+          "channel_embeddings"
+        ],
+        "compatible_with": [
+          "fe_tsrm_01"
+        ],
+        "incompatible_with": [
+          "in_tmixer_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "fe_tsrm_01",
+      "name": "Multi-Scale CNN Representation Layer",
+      "category": "feature_processor",
+      "framework": "TSRM",
+      "description": "多尺度CNN表示层。实现步骤：1. 输入通道特征 [batch, n_vars, d_model]；2. 转置为 [batch, d_model, n_vars] 以适配 Conv1d 的输入格式 (batch, channels, length)；3. 创建多个并行的一维卷积层：使用 nn.ModuleList 和 nn.Conv1d(in_channels=d_model, out_channels=d_model, kernel_size=k, dilation=d, padding=(k-1)*d//2)，其中 kernel_sizes=[3,5,7,9]，dilations=[1,2,3,4]；4. 对每个卷积层独立应用，得到多个输出 [batch, d_model, n_vars]；5. 将所有卷积输出转置回 [batch, n_vars, d_model] 并在特征维度拼接，得到 [batch, n_vars, d_model * num_kernels]；6. 应用层归一化 nn.LayerNorm(d_model * num_kernels) 和 GELU 激活；7. 创建可学习的核权重参数 nn.Parameter(torch.ones(num_kernels))，在拼接前对各卷积输出加权；8. 输出表示特征 [batch, n_vars, d_model * num_kernels]。",
+      "input_interface": {
+        "embedded_channels": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "d_model"
+          ]
+        }
+      },
+      "output_interface": {
+        "representation_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "d_model * num_kernels"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "in_tsrm_01"
+        ],
+        "provides": [
+          "multiscale_representations"
+        ],
+        "compatible_with": [
+          "bb_tsrm_01"
+        ],
+        "incompatible_with": [
+          "fe_tmixer_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "bb_tsrm_01",
+      "name": "Encoding Layer Backbone",
+      "category": "backbone_core",
+      "framework": "TSRM",
+      "description": "编码层骨干网络。输入表示特征 [batch,n_vars,repr_dim]，其中 repr_dim 必须从输入张量实际最后一维读取：repr_dim = representation_features.shape[-1]，禁止硬编码 256。1. LayerNorm 必须用 nn.LayerNorm(repr_dim)，即与输入最后一维一致；2. 多头自注意力使用 [batch,n_vars,repr_dim]，embed_dim=repr_dim；3. 残差连接保持 [batch,n_vars,repr_dim]；4. 第二次 LayerNorm 同样使用 repr_dim；5. 合并层将特征转置为 [batch,repr_dim,n_vars]，用 ConvTranspose1d(repr_dim,d_model,3,padding=1)，转置回 [batch,n_vars,d_model]；6. 残差若维度不一致，用 nn.Linear(repr_dim,d_model) 调整后再相加；7. 输出 [batch,n_vars,d_model]。重要：不要用固定 256 或其他猜测值构造 LayerNorm；所有投影的输入维必须与运行时张量最后一维一致。",
+      "input_interface": {
+        "representation_features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "repr_dim"
+          ]
+        }
+      },
+      "output_interface": {
+        "el_output": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "d_model"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "fe_tsrm_01"
+        ],
+        "provides": [
+          "encoded_features"
+        ],
+        "compatible_with": [
+          "oh_tsrm_01"
+        ],
+        "incompatible_with": [
+          "bb_tmixer_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "oh_tsrm_01",
+      "name": "Output Projection Head with Denormalization",
+      "category": "output_head",
+      "framework": "TSRM",
+      "description": "输出投影头。实现步骤：1. 输入编码器输出 [batch, n_vars, d_model] 和归一化统计量 norm_stats [batch, n_vars, 2]；2. 应用线性层将特征映射到预测长度：使用 nn.Linear(d_model, pred_len) 得到 [batch, n_vars, pred_len]；3. 转置为 [batch, pred_len, n_vars]；4. 添加可学习的输出偏置：nn.Parameter(torch.zeros(1, pred_len, n_vars))；5. 反归一化：从 norm_stats 中提取均值和标准差，mean = norm_stats[:, :, 0].unsqueeze(1)，std = norm_stats[:, :, 1].unsqueeze(1)，计算 denorm_pred = pred * std + mean；6. 输出最终预测 [batch, pred_len, n_vars]。",
+      "input_interface": {
+        "el_output": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "d_model"
+          ]
+        },
+        "norm_stats": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "n_vars",
+            "2"
+          ]
+        }
+      },
+      "output_interface": {
+        "forecast": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "n_vars"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "bb_tsrm_01"
+        ],
+        "provides": [
+          "forecast_output"
+        ],
+        "compatible_with": [
+          "lf_tsrm_01",
+          "lf_general_01"
+        ],
+        "incompatible_with": [
+          "oh_tmixer_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "lf_tsrm_01",
+      "name": "Standard MSE Loss",
+      "category": "loss_function",
+      "framework": "TSRM",
+      "description": "标准MSE损失函数。实现步骤：1. 输入预测 [batch, pred_len, n_vars] 和目标 [batch, pred_len, n_vars]；2. 使用 torch.nn.functional.mse_loss 计算均方误差，reduction='mean'；3. 可选添加可学习的损失权重参数 nn.Parameter(torch.ones(1)) 对损失进行缩放；4. 输出标量损失值。",
+      "input_interface": {
+        "predictions": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "n_vars"
+          ]
+        },
+        "targets": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "n_vars"
+          ]
+        }
+      },
+      "output_interface": {
+        "loss": {
+          "type": "float32",
+          "shape": []
+        }
+      },
+      "compatibility_rules": {
+        "requires": [
+          "oh_tsrm_01"
+        ],
+        "provides": [
+          "training_loss"
+        ],
+        "compatible_with": [
+          "ts_tsrm_01",
+          "ts_general_01"
+        ],
+        "incompatible_with": [
+          "lf_tmixer_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "ts_tsrm_01",
+      "name": "TSRM Training Strategy",
+      "category": "training_strategy",
+      "framework": "TSRM",
+      "description": "TSRM专用训练策略。实现步骤：1. 支持编码层数量N的配置（默认2-4层），通过 nn.ModuleList 堆叠多个编码层；2. 支持CNN核大小 kernel_sizes 和膨胀率 dilations 的参数配置；3. 支持是否启用合并层梯度 ML_grad 的布尔标志；4. 支持变体选择 variant（'standard' 或 'TSRM_IFC'），影响编码层中的线性层实现；5. 提供 get_optimizer() 方法返回 optim.Adam 优化器；6. 提供 get_scheduler() 方法返回 ReduceLROnPlateau 调度器；7. 提供 early_stopping() 方法实现早停机制。",
+      "compatibility_rules": {
+        "requires": [
+          "lf_tsrm_01"
+        ],
+        "provides": [
+          "training_protocol"
+        ],
+        "compatible_with": [
+          "inf_tsrm_01",
+          "inf_general_01"
+        ],
+        "incompatible_with": [
+          "ts_tmixer_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "inf_tsrm_01",
+      "name": "TSRM Inference Engine",
+      "category": "inference",
+      "framework": "TSRM",
+      "description": "TSRM推理引擎。实现步骤：1. 初始化时接收 model 和 denormalizer 实例；2. predict 方法：a) 输入原始序列 x [batch, seq_len, n_vars]；b) 调用 denormalizer(x, mode='norm') 获取归一化序列和统计量；c) 将归一化序列传入模型，同时传递统计量；d) 模型内部自动完成反归一化；e) 返回预测结果 [batch, pred_len, n_vars]；3. 支持批处理推理；4. 可选实现 analyze_attention_weights 方法提取注意力权重用于解释性分析。",
+      "compatibility_rules": {
+        "requires": [
+          "ts_tsrm_01"
+        ],
+        "provides": [
+          "inference_engine"
+        ],
+        "compatible_with": [],
+        "incompatible_with": [
+          "inf_tmixer_01"
+        ]
+      },
+      "rep_in": "SEQ",
+      "rep_out": "SEQ"
+    },
+    {
+      "id": "oh_general_01",
+      "name": "通用线性投影输出头",
+      "category": "output_head",
+      "framework": "Universal",
+      "description": "通用线性投影输出头。实现步骤：1. 输入骨干网络输出的特征 [batch, seq_len, hidden_dim]；2. 应用线性层 Linear(hidden_dim, n_vars) 将特征投影到变量空间，得到 [batch, seq_len, n_vars]；3. 取最后pred_len个时间步作为预测，或通过额外线性层生成pred_len长度；4. 输出预测 [batch, pred_len, n_vars]。",
+      "input_interface": {
+        "features": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "seq_len",
+            "hidden_dim"
+          ]
+        }
+      },
+      "output_interface": {
+        "forecast": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "n_vars"
+          ]
+        }
+      },
+      "compatibility_rules": {
+        "requires": [],
+        "provides": [
+          "forecast_output"
+        ],
+        "compatible_with": [
+          "lf_general_01",
+          "ts_general_01"
+        ],
+        "incompatible_with": []
+      },
+      "rep_in": "ANY",
+      "rep_out": "ANY"
+    },
+    {
+      "id": "lf_general_01",
+      "name": "通用均方误差损失函数",
+      "category": "loss_function",
+      "framework": "Universal",
+      "description": "通用均方误差损失函数。实现步骤：1. 输入预测 [batch, pred_len, n_vars] 和目标 [batch, pred_len, n_vars]；2. 计算逐元素平方误差 (pred - target)^2；3. 沿所有维度平均得到标量损失值；4. 输出标量损失。",
+      "input_interface": {
+        "predictions": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "n_vars"
+          ]
+        },
+        "targets": {
+          "type": "float32",
+          "shape": [
+            "batch",
+            "pred_len",
+            "n_vars"
+          ]
+        }
+      },
+      "output_interface": {
+        "loss": {
+          "type": "float32",
+          "shape": []
+        }
+      },
+      "compatibility_rules": {
+        "requires": [],
+        "provides": [
+          "training_loss"
+        ],
+        "compatible_with": [
+          "ts_general_01",
+          "inf_general_01"
+        ],
+        "incompatible_with": []
+      },
+      "rep_in": "ANY",
+      "rep_out": "ANY"
+    },
+    {
+      "id": "ts_general_01",
+      "name": "通用训练策略",
+      "category": "training_strategy",
+      "framework": "Universal",
+      "description": "通用训练策略。实现步骤：1. 支持标准训练循环（epochs、batch_size配置）；2. 支持学习率调度器（如余弦退火、StepLR）；3. 支持早停机制（patience参数）；4. 支持梯度裁剪；5. 支持混合精度训练；6. 支持模型检查点保存。",
+      "compatibility_rules": {
+        "requires": [
+          "lf_general_01"
+        ],
+        "provides": [
+          "training_protocol"
+        ],
+        "compatible_with": [
+          "inf_general_01"
+        ],
+        "incompatible_with": []
+      },
+      "rep_in": "ANY",
+      "rep_out": "ANY"
+    },
+    {
+      "id": "inf_general_01",
+      "name": "通用推理引擎",
+      "category": "inference",
+      "framework": "Universal",
+      "description": "通用推理引擎。实现步骤：1. 输入待预测序列；2. 前向传播通过模型；3. 输出预测结果；4. 支持批量推理；5. 支持导出模型为ONNX/TorchScript。",
+      "compatibility_rules": {
+        "requires": [
+          "ts_general_01"
+        ],
+        "provides": [
+          "inference_engine"
+        ],
+        "compatible_with": [],
+        "incompatible_with": []
+      },
+      "rep_in": "ANY",
+      "rep_out": "ANY"
+    }
+  ],
+  "metadata": {
+    "total_frameworks": 15,
+    "total_components": 124,
+    "framework_list": [
+      "MC-ANN",
+      "TimeMixer",
+      "iTransformer",
+      "TimesNet",
+      "FreTS",
+      "Koopa",
+      "TimeFilter",
+      "SCINet",
+      "NHITS",
+      "WPMixer",
+      "PatchTST",
+      "FEDformer",
+      "DLinear",
+      "LightTS",
+      "TSRM"
+    ],
+    "components_per_framework": 8,
+    "universal_components": 4,
+    "total_categories": 8,
+    "compatibility_system": "universal_adapter_based",
+    "llm_ready": true,
+    "last_updated": "2026-01-011",
+    "adapters": [
+      {
+        "from": "SEQ",
+        "to": "TOK",
+        "name": "PatchifyAdapter",
+        "description": "unfold [B,L,C] -> [B,N,P,C]; per-channel Linear(P, d_model) -> [B,N,D]"
+      },
+      {
+        "from": "TOK",
+        "to": "SEQ",
+        "name": "FoldAdapter",
+        "description": "per-channel Linear(d_model, P) -> [B,N,P,C]; fold/overlap-add -> [B,L,C]"
+      },
+      {
+        "from": "SEQ",
+        "to": "FEAT",
+        "name": "SafeLinear(C, D)",
+        "description": "per-timestep Linear(C, D)"
+      },
+      {
+        "from": "FEAT",
+        "to": "SEQ",
+        "name": "SafeLinear(D, C)",
+        "description": "per-timestep Linear(D, C)"
+      },
+      {
+        "from": "TOK",
+        "to": "FEAT",
+        "name": "SafeLinear(D_in, D_out)",
+        "description": "token feature dimension alignment"
+      },
+      {
+        "from": "FEAT",
+        "to": "TOK",
+        "name": "SafeLinear(D_in, D_out)",
+        "description": "token feature dimension alignment"
+      },
+      {
+        "from": "ANY",
+        "to": "ANY",
+        "name": "norm_stats_pass",
+        "description": "dp norm_stats [B,C,2] must be passed to output head"
+      }
+    ]
+  }
+}
